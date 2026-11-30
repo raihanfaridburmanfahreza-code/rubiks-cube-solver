@@ -31,7 +31,7 @@ import {
 } from './cube.ts';
 import type { Cubie } from './cube.ts';
 import {
-  SLICE_N, FLIP_N, SLICE_PERM_N, PHASE2_MOVES, MEET_DEPTH, meetKey, meetLookup,
+  SLICE_N, FLIP_N, TWIST_N, SLICE_PERM_N, PHASE2_MOVES, MEET_DEPTH, meetKey, meetLookup,
   twistOf, flipOf, sliceOf, cornerPermOf, udEdgePermOf, slicePermOf,
 } from './tables.ts';
 import type { Tables } from './tables.ts';
@@ -134,7 +134,10 @@ export class Solver {
     const b = t.pruneTwistSlice[twist * SLICE_N + slice];
     const s = t.twistSymToRep[twist];
     const c = t.pruneTwistFlip[t.twistClassOf[twist] * FLIP_N + t.flipBySym[flip * 8 + s]];
-    return Math.max(a, b, c);
+    const packed = t.rawFsToSym[flip * SLICE_N + slice];
+    const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[twist * 16 + (packed & 15)];
+    const d = (t.prun3[idx3 >>> 1] >>> ((idx3 & 1) << 2)) & 15;
+    return Math.max(a, b, c, d);
   }
 
   // Phase 1 IDA*, first solution: returns the solution length when the
@@ -199,8 +202,16 @@ export class Solver {
         if (t.pruneFlipSlice[nf * SLICE_N + ns] > depth - 1) continue;
         const nt = t.twistMove[tBase + m];
         if (t.pruneTwistSlice[nt * SLICE_N + ns] > depth - 1) continue;
-        const s = t.twistSymToRep[nt];
-        if (t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]] > depth - 1) continue;
+        if (depth - 1 < t.prun3Cap) {
+          // The 3-coordinate bound is exact in this range and
+          // dominates TwistFlip, so it replaces it here.
+          const packed = t.rawFsToSym[nf * SLICE_N + ns];
+          const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[nt * 16 + (packed & 15)];
+          if (((t.prun3[idx3 >>> 1] >>> ((idx3 & 1) << 2)) & 15) > depth - 1) continue;
+        } else {
+          const s = t.twistSymToRep[nt];
+          if (t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]] > depth - 1) continue;
+        }
         this.path1[at] = m;
         const keep = this.enum1(depth - 1, nf, nt, ns, face, prevFace, at + 1, visit);
         if (!keep || this.aborted) return false;
@@ -248,6 +259,12 @@ export class Solver {
         const s = t.twistSymToRep[tw];
         const hTF = t.pruneTwistFlip[t.twistClassOf[tw] * FLIP_N + t.flipBySym[f * 8 + s]];
         if (hTF > h) h = hTF;
+        if (depth - 1 < t.prun3Cap) {
+          const packed = t.rawFsToSym[f * SLICE_N + sl];
+          const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[tw * 16 + (packed & 15)];
+          const h3 = (t.prun3[idx3 >>> 1] >>> ((idx3 & 1) << 2)) & 15;
+          if (h3 > h) h = h3;
+        }
         if (h > depth - 1) continue;
         const j = base + n++;
         this.kidMove[j] = m;
@@ -307,6 +324,7 @@ export class Solver {
     const h = Math.max(
       t.pruneCpSp[cp * SLICE_PERM_N + sp],
       t.pruneEpSp[ep * SLICE_PERM_N + sp],
+      t.pruneEpCComb[t.epClassOfEp[ep] * 70 + t.ccombTrans[t.ccombOfCp[cp] * t.ccombSymN + t.epSymToRep[ep]]],
     );
     if (h > depth) return -1;
     // Only states within MEET_DEPTH of solved can be in the meet hash,
@@ -327,7 +345,14 @@ export class Solver {
         return -1;
       }
     }
-    if (depth === 0) return -1;
+    // MITM base case (consultant fix, V7): the meet table holds EVERY
+    // state within MEET_DEPTH of solved, so a lookup miss at
+    // depth <= MEET_DEPTH proves the true distance exceeds the
+    // remaining depth — the whole subtree below is hopeless and must
+    // not be explored. The previous code kept recursing to depth 0
+    // under a miss, re-searching up to 6 plies of dead tree at every
+    // leaf (the dominant phase-2 node cost).
+    if (depth <= MEET_DEPTH) return -1;
     for (let k = 0; k < 10; k++) {
       const m = PHASE2_MOVES[k];
       const face = (m / 3) | 0;
@@ -358,8 +383,14 @@ export class Solver {
     const h2 = Math.max(
       t.pruneCpSp[cp * SLICE_PERM_N + sp],
       t.pruneEpSp[ep * SLICE_PERM_N + sp],
+      t.pruneEpCComb[t.epClassOfEp[ep] * 70 + t.ccombTrans[t.ccombOfCp[cp] * t.ccombSymN + t.epSymToRep[ep]]],
     );
-    for (let d2 = h2; d2 <= maxDepth2; d2++) {
+    // When the whole phase-2 allowance fits in the meet table, one
+    // call at maxDepth2 settles it: the table holds every state
+    // within MEET_DEPTH of solved, so the IDA* iteration over d2
+    // would only repeat the same lookup.
+    const d2From = maxDepth2 <= MEET_DEPTH ? maxDepth2 : h2;
+    for (let d2 = d2From; d2 <= maxDepth2; d2++) {
       if (this.aborted || this.leafAbort) return null;
       const used = this.search2meet(d2, cp, ep, sp, -1, -1, 0);
       if (used >= 0) {
@@ -722,6 +753,12 @@ export class OrderedSearch {
         const s = t.twistSymToRep[nt];
         const hTF = t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]];
         if (hTF > h) h = hTF;
+        if (rem - 1 < t.prun3Cap) {
+          const packed = t.rawFsToSym[nf * SLICE_N + ns];
+          const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[nt * 16 + (packed & 15)];
+          const h3 = (t.prun3[idx3 >>> 1] >>> ((idx3 & 1) << 2)) & 15;
+          if (h3 > h) h = h3;
+        }
         if (h > rem - 1) continue;
         const j = base + n++;
         this.kidMove[j] = m;
