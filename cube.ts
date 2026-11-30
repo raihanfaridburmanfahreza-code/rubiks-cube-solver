@@ -112,6 +112,39 @@ export function applyMoves(c: Cubie, moves: ArrayLike<number>): Cubie {
   return c;
 }
 
+// Copies src into dst in place (no allocation).
+export function copyCube(dst: Cubie, src: Cubie): void {
+  dst.cp.set(src.cp);
+  dst.co.set(src.co);
+  dst.ep.set(src.ep);
+  dst.eo.set(src.eo);
+}
+
+// Writes a * b into out (out must not alias a or b). No allocation.
+export function multiplyInto(out: Cubie, a: Cubie, b: Cubie): void {
+  for (let i = 0; i < 8; i++) {
+    const from = b.cp[i];
+    out.cp[i] = a.cp[from];
+    out.co[i] = (a.co[from] + b.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    const from = b.ep[i];
+    out.ep[i] = a.ep[from];
+    out.eo[i] = (a.eo[from] + b.eo[i]) & 1;
+  }
+}
+
+// Applies move m (0..17) to c in place, using scratch as a temporary
+// buffer. Equivalent to applyMove but allocates nothing.
+export function applyMoveInPlace(c: Cubie, scratch: Cubie, m: number): void {
+  const face = FACE_MOVES[(m / 3) | 0];
+  const times = (m % 3) + 1;
+  for (let k = 0; k < times; k++) {
+    multiplyInto(scratch, c, face);
+    copyCube(c, scratch);
+  }
+}
+
 export function isSolved(c: Cubie): boolean {
   for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
   for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;

@@ -93,4 +93,9 @@ export const FRAMES: Frame[] = [identity, rotX, rotZ, inverse, rotXInverse, rotZ
 
 // The frames worth a second, deeper sweep when the first sweep's best is
 // still well above the likely optimum.
-export const FRAMES_DEEP: Frame[] = [identity, rotX, rotZ, inverse];
+export const FRAMES_DEEP: Frame[] = [identity, rotX, inverse];
+
+// The frame used by the bound-ordered depth-13 finisher for the most
+// stubborn cubes (see solver.ts): the rotX view, which in development
+// was the one that cracked the hardest practice cube.
+export const FRAMES_C: Frame[] = [rotX];
