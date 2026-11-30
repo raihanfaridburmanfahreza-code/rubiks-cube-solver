@@ -121,6 +121,16 @@ export const SLICE_PERM_N = 24;
 // The ten phase-2 moves as move numbers: U, U2, U', D, D2, D', R2, F2, L2, B2.
 export const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
 
+// Meet-in-the-middle for phase 2: every subgroup state within MEET_DEPTH
+// moves of solved is enumerated at startup. The map value is one shortest
+// move sequence from solved to that state, packed base-11 with digit =
+// PHASE2_MOVES slot + 1 and the least significant digit the first move.
+export const MEET_DEPTH = 6;
+
+export function meetKey(cp: number, ep: number, sp: number): number {
+  return (cp * PERM_N + ep) * SLICE_PERM_N + sp;
+}
+
 export interface Tables {
   twistMove: Uint16Array;
   flipMove: Uint16Array;
@@ -132,6 +142,7 @@ export interface Tables {
   pruneFlipSlice: Uint8Array;
   pruneCpSp: Uint8Array;
   pruneEpSp: Uint8Array;
+  phase2Meet: Map<number, number>;
 }
 
 function repCube(mutate: (c: Cubie) => void): Cubie {
@@ -266,8 +277,37 @@ export function buildTables(): Tables {
     }
   });
 
+  // Meet-in-the-middle table for phase 2 (see MEET_DEPTH). The search
+  // uses the same move-order pruning as the solver; every shortest
+  // sequence has an order-canonical form of the same length, so the
+  // first sequence recorded for a state (depths are tried in increasing
+  // order) is a shortest one.
+  const phase2Meet = new Map<number, number>();
+  const meetDfs = (
+    depthLeft: number, cp: number, ep: number, sp: number,
+    prevFace: number, prevPrevFace: number, pack: number, place: number,
+  ): void => {
+    const key = meetKey(cp, ep, sp);
+    if (!phase2Meet.has(key)) phase2Meet.set(key, pack);
+    if (depthLeft === 0) return;
+    for (let k = 0; k < 10; k++) {
+      const m = PHASE2_MOVES[k];
+      const face = (m / 3) | 0;
+      if (face === prevFace) continue;
+      if (prevFace >= 0 && face === prevPrevFace && Math.abs(face - prevFace) === 3) continue;
+      if (prevFace >= 0 && face - prevFace === -3) continue;
+      meetDfs(
+        depthLeft - 1,
+        cpMove[cp * 10 + k], epMove[ep * 10 + k], spMove[sp * 10 + k],
+        face, prevFace, pack + (k + 1) * place, place * 11,
+      );
+    }
+  };
+  for (let d = 0; d <= MEET_DEPTH; d++) meetDfs(d, 0, 0, 0, -1, -1, 0, 1);
+
   return {
     twistMove, flipMove, sliceMove, cpMove, epMove, spMove,
     pruneTwistSlice, pruneFlipSlice, pruneCpSp, pruneEpSp,
+    phase2Meet,
   };
 }

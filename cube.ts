@@ -161,6 +161,46 @@ export function fromFacelets(s: string): Cubie {
   return c;
 }
 
+// Renders a cubie cube back to its 54-letter facelet string (the exact
+// inverse of fromFacelets).
+export function toFacelets(c: Cubie): string {
+  const out = new Array<string>(54).fill('');
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACE_LETTERS[i];
+  for (let i = 0; i < 8; i++) {
+    const slots = CORNER_FACELET[i];
+    const cubie = CORNER_COLOR[c.cp[i]];
+    for (let n = 0; n < 3; n++) out[slots[(n + c.co[i]) % 3]] = cubie[n];
+  }
+  for (let i = 0; i < 12; i++) {
+    const slots = EDGE_FACELET[i];
+    const cubie = EDGE_COLOR[c.ep[i]];
+    for (let n = 0; n < 2; n++) out[slots[(n + c.eo[i]) % 2]] = cubie[n];
+  }
+  return out.join('');
+}
+
+// The inverse cube state: solving it and inverting the resulting move
+// sequence solves the original cube in the same number of moves.
+export function invertCube(c: Cubie): Cubie {
+  const inv = solvedCube();
+  for (let i = 0; i < 8; i++) {
+    inv.cp[c.cp[i]] = i;
+    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[c.ep[i]] = i;
+    inv.eo[c.ep[i]] = c.eo[i];
+  }
+  return inv;
+}
+
+// The inverse of a single move number.
+export function invertMove(m: number): number {
+  const face = (m / 3) | 0;
+  const power = m % 3;
+  return face * 3 + (power === 1 ? 1 : power === 0 ? 2 : 0);
+}
+
 const FACE_LETTERS = 'URFDLB';
 
 // Renders a move number as a token: U, U2, U', ...
