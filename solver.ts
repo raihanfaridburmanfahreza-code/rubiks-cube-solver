@@ -52,7 +52,13 @@ const MAIN_STOP = 16;
 // completion cost varies wildly with the remaining depth).
 const MAIN_BUDGET1_LOW = 500_000;
 const MAIN_BUDGET1_DEEP = 1_200_000;
-const MAIN_BUDGET1_CUBE = 3_200_000;
+const MAIN_BUDGET1_CUBE = 4_800_000;
+// Tiered soft-cap (V6 direction 1): a cube that is already at 17 or
+// better leaves the main pass early once it has spent this many
+// phase-1 nodes — the remaining runtime belongs to the cubes still at
+// 18+, which keep the full MAIN_BUDGET1_CUBE above. Cubes at 17 are
+// NOT abandoned: the finisher still serves them (POLISH_FROM = 17).
+const TIER17_NODE_CAP = 1_000_000;
 const MAIN_BUDGET2 = 1_500_000;
 // Per-completion phase-2 node cap in the main pass: a leaf whose
 // phase-2 search needs more than this is almost always a leaf whose
@@ -508,6 +514,7 @@ export class Solver {
         this.statsNodes2 += this.nodes2;
         cubeNodes1 += this.nodes1;
         if (cubeNodes1 > MAIN_BUDGET1_CUBE) break outer;
+        if (best.length <= 17 && cubeNodes1 > TIER17_NODE_CAP) break outer;
       }
     }
 
