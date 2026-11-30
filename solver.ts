@@ -68,7 +68,7 @@ const MAIN_BUDGET2 = 1_500_000;
 const MAIN_LEAF_BUDGET2 = 12_000;
 // Bound-ordered finisher (see OrderedSearch and Solver.polish).
 const FINISHER_DEPTH = 13;
-const FINISHER_QUANTUM = 2_000_000;
+const FINISHER_QUANTUM = 1_000_000;
 const FINISHER_PHASE2_NODES = 2_000_000;
 const POLISH_FROM = 17; // cubes at this length or longer enter the finisher
 const POLISH_TARGET = 16; // ... and leave it at this length or shorter
@@ -584,8 +584,15 @@ export class Solver {
 
     let spent = 0;
     while (spent < totalNodes) {
-      const active = states.filter((p) => !p.done && p.best.length > POLISH_TARGET);
-      if (active.length === 0) break;
+      const activeAll = states.filter((p) => !p.done && p.best.length > POLISH_TARGET);
+      if (activeAll.length === 0) break;
+      // Two tiers: cubes at 18+ moves are served first; the 17-move
+      // cubes only receive what is left once every harder cube is
+      // exhausted or solved down to the target. (On random sets the
+      // deep wins live in the hard tier; the 17s were burning a
+      // third of the budget without improving.)
+      const tier1 = activeAll.filter((p) => p.best.length >= 18);
+      const active = tier1.length > 0 ? tier1 : activeAll;
       active.sort((a, b) => b.best.length - a.best.length || a.idx - b.idx);
       let progressed = false;
       for (const p of active) {
