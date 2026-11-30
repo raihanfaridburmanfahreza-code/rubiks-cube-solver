@@ -1,19 +1,29 @@
 // Two-phase solver (Kociemba's approach, implemented from scratch here):
 // phase 1 brings the cube into the subgroup <U, D, R2, F2, L2, B2> with an
 // IDA* search over the flip/twist/slice coordinates, phase 2 solves inside
-// the subgroup over corner/edge/slice permutation coordinates. Both phases
-// prune with the BFS distance tables from tables.ts.
+// the subgroup over corner/edge/slice permutation coordinates. Phase 1
+// prunes with three exact BFS tables (flip/slice, twist/slice and the
+// symmetry-compressed twist/flip table), phase 2 with two tables plus a
+// meet-in-the-middle hash of every state within 6 moves of solved.
 //
-// After a first complete solution is known, an improvement pass enumerates
-// phase-1 prefixes by increasing length and completes each one with a
-// phase-2 search bounded to beat the best total length so far.
-//
-// The whole search runs in several frames (see frames.ts): the cube viewed
-// with each pair of faces as the U/D axis, and as its own inverse. Each
-// frame has a different two-phase split, so the best solution over all
-// frames is usually several moves shorter than any single frame's. All
-// limits are deterministic node budgets, never the clock, so repeated
-// runs of the entry produce byte-identical output.
+// V5 search organisation:
+// - The improvement pass is interleaved over all six frames (3 axes x
+//   normal/inverse) depth by depth, with one shared best length: as soon
+//   as one frame finds a shorter solution, every other frame's remaining
+//   search is bounded by it (snowball pruning). A cube stops as soon as
+//   it reaches 14 moves, the shortest scramble par, where the score is
+//   already maximal.
+// - Phase-1 children are pre-pruned in the parent loop (child coordinates
+//   and bound are computed before recursing), and at the last phase-1
+//   step the ten subgroup moves are blocked: ending phase 1 with a
+//   subgroup move means the prefix one step earlier was already in the
+//   subgroup and was completed with a larger phase-2 allowance.
+// - Cubes that stay long go to a bound-ordered depth-13 finisher that is
+//   resumable and round-robin: every hard cube receives equal quanta of
+//   nodes across all six frames in turn, so no cube can starve the
+//   others the way the old first-come-first-served allowance did.
+// All limits are deterministic node budgets, never the clock, so
+// repeated runs of the entry produce byte-identical output.
 
 import {
   cloneCube, applyMoves, isSolved, simplifyMoves, invertMove,
@@ -21,44 +31,49 @@ import {
 } from './cube.ts';
 import type { Cubie } from './cube.ts';
 import {
-  SLICE_N, SLICE_PERM_N, PHASE2_MOVES, meetKey,
+  SLICE_N, FLIP_N, SLICE_PERM_N, PHASE2_MOVES, MEET_DEPTH, meetKey, meetLookup,
   twistOf, flipOf, sliceOf, cornerPermOf, udEdgePermOf, slicePermOf,
 } from './tables.ts';
 import type { Tables } from './tables.ts';
-import { FRAMES, FRAMES_DEEP, FRAMES_C } from './frames.ts';
+import { FRAMES } from './frames.ts';
 import type { Frame } from './frames.ts';
 
 const MAX_DEPTH1 = 12;
-// Deterministic per-cube node budgets. Sweep A gives every frame a modest
-// improvement budget; sweep B re-runs the plain frames with a deeper one
-// when the best solution is still long.
-const SWEEP_A_PHASE1_NODES = 1_200_000;
-const SWEEP_A_PHASE2_NODES = 2_000_000;
-const SWEEP_B_PHASE1_NODES = 3_000_000;
-const SWEEP_B_PHASE2_NODES = 5_000_000;
-// At or below these lengths a cube is at (or one move above) the best
-// length this class of solver can expect, so searching further frames is
-// not worth the node budget.
-const STOP_SWEEP_A = 16;
-const STOP_SWEEP_B = 17;
-const RUN_SWEEP_B_FROM = 18;
-// Bound-ordered depth-13 finisher for cubes still at 19+ after the main
-// sweeps: a separate enumeration that visits phase-1 children in
-// increasing-bound order, which reaches the fruitful deep prefixes far
-// earlier than the fixed move order does.
-const FINISHER_PHASE1_NODES = 4_500_000;
+// 14 is the minimum par (scrambles are 16-18 moves, par = length - 2),
+// so a 14-move solution scores the maximum 100,000 for its cube and any
+// further search on it is worthless.
+const EARLY_EXIT = 14;
+// The main interleaved pass stops improving a cube at this length; the
+// finisher takes over from there.
+const MAIN_STOP = 16;
+// Deterministic node budgets for the main pass: per-call phase-1
+// budgets, plus per-cube totals across the whole improvement pass so
+// no single cube can eat the run (phase 2 is shared because a leaf's
+// completion cost varies wildly with the remaining depth).
+const MAIN_BUDGET1_LOW = 500_000;
+const MAIN_BUDGET1_DEEP = 1_200_000;
+const MAIN_BUDGET1_CUBE = 3_200_000;
+const MAIN_BUDGET2 = 1_500_000;
+// Per-completion phase-2 node cap in the main pass: a leaf whose
+// phase-2 search needs more than this is almost always a leaf whose
+// true phase-2 distance exceeds the remaining depth anyway (the
+// meet table keeps genuine completions cheap), and one runaway leaf
+// must not eat the whole call budget.
+const MAIN_LEAF_BUDGET2 = 12_000;
+// Bound-ordered finisher (see OrderedSearch and Solver.polish).
+const FINISHER_DEPTH = 13;
+const FINISHER_QUANTUM = 2_000_000;
 const FINISHER_PHASE2_NODES = 2_000_000;
-const RUN_FINISHER_FROM = 20;
-const STOP_FINISHER = 17;
-// Total finisher nodes across the whole run (all instances share one
-// Solver). The finisher is a lottery ticket per hard cube — it cracked
-// one of four in development — so its total cost is capped; main.ts
-// spends it in a second pass over the cubes that stayed long.
-const FINISHER_RUN_ALLOWANCE = 9_500_000;
+const POLISH_FROM = 17; // cubes at this length or longer enter the finisher
+const POLISH_TARGET = 16; // ... and leave it at this length or shorter
 
-// Move-order pruning shared by both phases: never turn the same face twice
-// in a row, and within a pair of opposite faces keep one canonical order
-// (opposite turns commute, so no shortest solution is lost).
+// The ten subgroup (phase-2) moves, for the last-step phase-1 block.
+const G1: boolean[] = new Array<boolean>(18).fill(false);
+for (const m of PHASE2_MOVES) G1[m] = true;
+
+// Move-order pruning shared by both phases: never turn the same face
+// twice in a row, and within a pair of opposite faces keep one canonical
+// order (opposite turns commute, so no shortest solution is lost).
 function moveAllowed(face: number, prevFace: number, prevPrevFace: number): boolean {
   if (face === prevFace) return false;
   if (prevFace >= 0 && face === prevPrevFace && Math.abs(face - prevFace) === 3) return false;
@@ -66,9 +81,9 @@ function moveAllowed(face: number, prevFace: number, prevPrevFace: number): bool
   return true;
 }
 
-// Decodes a packed phase2Meet sequence (see tables.ts) into the given
-// buffer, in the order the moves are applied to the solved cube, and
-// returns its length. No allocation.
+// Decodes a packed meet sequence (see tables.ts) into the given buffer,
+// in the order the moves are applied to the solved cube, and returns its
+// length. No allocation.
 function unpackMeetInto(pack: number, buf: Int32Array): number {
   let n = 0;
   while (pack > 0) {
@@ -85,29 +100,41 @@ export class Solver {
   private path2: Int8Array = new Int8Array(32);
   private nodes1 = 0;
   private nodes2 = 0;
-  private budget1 = SWEEP_A_PHASE1_NODES;
-  private budget2 = SWEEP_A_PHASE2_NODES;
+  private budget1 = MAIN_BUDGET1_LOW;
+  private budget2 = MAIN_BUDGET2;
   private aborted = false;
+  // Leaf-local phase-2 budget (main pass completions): leafStart2 is
+  // the nodes2 snapshot at the current completion's start; when the
+  // leaf's share is spent, leafAbort is set (not aborted) so the
+  // enumeration carries on with the next leaf.
+  private leafBudget2 = Number.MAX_SAFE_INTEGER;
+  private leafStart2 = 0;
+  private leafAbort = false;
+  // Cumulative node counters for diagnostics.
+  statsNodes1 = 0;
+  statsNodes2 = 0;
 
   constructor(tables: Tables) {
     this.tables = tables;
   }
 
-  // Phase 1 lower bound from the two coordinate-pair pruning tables. (A
-  // third twist/flip table was tried during development: its bound is
-  // stronger, but the 4.5 MB table's cache misses made every search node
-  // slower than the pruning saved, so it is not used.)
+  // Phase 1 lower bound: the max of the three exact coordinate-pair
+  // distances. The twist/flip term goes through the symmetry classes:
+  // dist(twist, flip) = table[class(twist)][flip transformed by the
+  // symmetry that carries twist to its class representative].
   private bound1(flip: number, twist: number, slice: number): number {
     const t = this.tables;
-    return Math.max(
-      t.pruneFlipSlice[flip * SLICE_N + slice],
-      t.pruneTwistSlice[twist * SLICE_N + slice],
-    );
+    const a = t.pruneFlipSlice[flip * SLICE_N + slice];
+    const b = t.pruneTwistSlice[twist * SLICE_N + slice];
+    const s = t.twistSymToRep[twist];
+    const c = t.pruneTwistFlip[t.twistClassOf[twist] * FLIP_N + t.flipBySym[flip * 8 + s]];
+    return Math.max(a, b, c);
   }
 
-  // Phase 1 IDA*, first solution: returns the solution length when the goal
-  // (all three coordinates at their solved values) is reached within
-  // `depth`, else -1. The found moves are left in this.path1[0..length).
+  // Phase 1 IDA*, first solution: returns the solution length when the
+  // goal (all three coordinates at their solved values) is reached
+  // within `depth`, else -1. The found moves are left in
+  // this.path1[0..length).
   private search1(
     depth: number, flip: number, twist: number, slice: number,
     prevFace: number, prevPrevFace: number, at: number,
@@ -134,10 +161,13 @@ export class Solver {
     return -1;
   }
 
-  // Phase 1 enumeration at one exact depth: calls visit() for every move
-  // sequence of exactly `depth` moves that ends in the subgroup. Stops
-  // early when the node budget is spent (this.aborted) or visit() returns
-  // false.
+  // Phase 1 enumeration at one exact depth with parent-side pre-pruning:
+  // a child's coordinates and bound are computed in this loop and the
+  // recursive call happens only when the child can still fit. Calls
+  // visit() for every move sequence of exactly `depth` moves that ends
+  // in the subgroup (the caller guarantees the root bound fits `depth`,
+  // and the pre-prune guarantees it at every deeper node). Stops early
+  // when the node budget is spent or visit() returns false.
   private enum1(
     depth: number, flip: number, twist: number, slice: number,
     prevFace: number, prevPrevFace: number, at: number,
@@ -148,42 +178,40 @@ export class Solver {
       this.aborted = true;
       return false;
     }
+    if (depth === 0) return visit();
     const t = this.tables;
-    const h = this.bound1(flip, twist, slice);
-    if (h > depth) return true;
-    if (depth === 0) return h === 0 ? visit() : true;
+    const fBase = flip * 18;
+    const tBase = twist * 18;
+    const sBase = slice * 18;
     for (let face = 0; face < 6; face++) {
       if (!moveAllowed(face, prevFace, prevPrevFace)) continue;
       for (let power = 0; power < 3; power++) {
         const m = face * 3 + power;
+        if (depth === 1 && G1[m]) continue; // last-step subgroup block
+        const nf = t.flipMove[fBase + m];
+        const ns = t.sliceMove[sBase + m];
+        if (t.pruneFlipSlice[nf * SLICE_N + ns] > depth - 1) continue;
+        const nt = t.twistMove[tBase + m];
+        if (t.pruneTwistSlice[nt * SLICE_N + ns] > depth - 1) continue;
+        const s = t.twistSymToRep[nt];
+        if (t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]] > depth - 1) continue;
         this.path1[at] = m;
-        const keep = this.enum1(
-          depth - 1,
-          t.flipMove[flip * 18 + m],
-          t.twistMove[twist * 18 + m],
-          t.sliceMove[slice * 18 + m],
-          face, prevFace, at + 1, visit,
-        );
+        const keep = this.enum1(depth - 1, nf, nt, ns, face, prevFace, at + 1, visit);
         if (!keep || this.aborted) return false;
       }
     }
     return true;
   }
 
-  // Per-level scratch for the bound-ordered enumeration below: up to 18
-  // children per node with their move and bound, plus an index array the
-  // selection step permutes.
+  // Per-level scratch for the bound-ordered enumeration below.
   private kidMove: Int32Array = new Int32Array(32 * 18);
   private kidH: Int32Array = new Int32Array(32 * 18);
   private kidIdx: Int32Array = new Int32Array(32 * 18);
 
-  // Bound-ordered variant of enum1: same exact-depth enumeration and the
-  // same node budget, but children are visited most-promising first
-  // (increasing full phase-1 bound). Only (move, bound) pairs are stored
-  // per child; coordinates are recomputed during the descent exactly as
-  // in enum1, which keeps the per-node cost moderate. Under a budget
+  // Bound-ordered variant of enum1: children are visited
+  // most-promising first (increasing phase-1 bound). Under a budget
   // this reaches the short-phase-2 prefixes that the fixed order only
-  // finds late.
+  // finds late. Same pre-pruning and last-step block as enum1.
   private enum1Ordered(
     depth: number, flip: number, twist: number, slice: number,
     prevFace: number, prevPrevFace: number, at: number,
@@ -194,24 +222,26 @@ export class Solver {
       this.aborted = true;
       return false;
     }
+    if (depth === 0) return visit();
     const t = this.tables;
-    const h = this.bound1(flip, twist, slice);
-    if (h > depth) return true;
-    if (depth === 0) return h === 0 ? visit() : true;
     const base = at * 18;
     let n = 0;
     for (let face = 0; face < 6; face++) {
       if (!moveAllowed(face, prevFace, prevPrevFace)) continue;
       for (let power = 0; power < 3; power++) {
         const m = face * 3 + power;
+        if (depth === 1 && G1[m]) continue;
         const f = t.flipMove[flip * 18 + m];
         const sl = t.sliceMove[slice * 18 + m];
-        // Cheap half of the bound first: most children die here and
-        // never pay for the twist lookup.
         const hF = t.pruneFlipSlice[f * SLICE_N + sl];
         if (hF > depth - 1) continue;
         const tw = t.twistMove[twist * 18 + m];
-        const h = Math.max(hF, t.pruneTwistSlice[tw * SLICE_N + sl]);
+        const hT = t.pruneTwistSlice[tw * SLICE_N + sl];
+        let h = Math.max(hF, hT);
+        if (h > depth - 1) continue;
+        const s = t.twistSymToRep[tw];
+        const hTF = t.pruneTwistFlip[t.twistClassOf[tw] * FLIP_N + t.flipBySym[f * 8 + s]];
+        if (hTF > h) h = hTF;
         if (h > depth - 1) continue;
         const j = base + n++;
         this.kidMove[j] = m;
@@ -220,7 +250,6 @@ export class Solver {
       }
     }
     for (let k = 0; k < n; k++) {
-      // Select the smallest-bound remaining child.
       let argmin = k;
       for (let j = k + 1; j < n; j++) {
         if (this.kidH[base + this.kidIdx[base + j]] < this.kidH[base + this.kidIdx[base + argmin]]) {
@@ -244,17 +273,15 @@ export class Solver {
     return true;
   }
 
-  // Phase 2 IDA* over the ten subgroup moves, with the meet-in-the-middle
-  // table as an early goal: a state in the table finishes the search when
-  // its exact tabled distance fits the remaining depth, and prunes the
-  // branch when it does not. `depth` is the remaining TOTAL phase-2
-  // depth, so the pruning tables keep their full strength. Returns the
-  // number of front moves used (the tabled suffix, to be inverted, is
-  // left in this.meetBuf[0..meetLen)), -1 on failure, or -2 when the
-  // shared phase-2 node budget runs out mid-search.
+  // Phase 2 IDA* over the ten subgroup moves, with the meet-in-the-
+  // middle hash as an early goal: a state in the hash finishes the
+  // search when its exact tabled distance fits the remaining depth, and
+  // prunes the branch when it does not. Returns the number of front
+  // moves used (the tabled suffix, to be inverted, is left in
+  // this.meetBuf[0..meetLen)), -1 on failure, or -2 when the shared
+  // phase-2 node budget runs out mid-search.
   private meetBuf: Int32Array = new Int32Array(8);
   private meetLen = 0;
-  // Scratch cubes for the allocation-free completion path.
   private stage: Cubie = solvedCube();
   private scratch: Cubie = solvedCube();
 
@@ -266,20 +293,24 @@ export class Solver {
       this.aborted = true;
       return -2;
     }
+    if (this.nodes2 - this.leafStart2 > this.leafBudget2) {
+      this.leafAbort = true;
+      return -2;
+    }
     const t = this.tables;
     const h = Math.max(
       t.pruneCpSp[cp * SLICE_PERM_N + sp],
       t.pruneEpSp[ep * SLICE_PERM_N + sp],
     );
     if (h > depth) return -1;
-    // Only states within MEET_DEPTH of solved can be in the meet table,
-    // and those all have h <= MEET_DEPTH, so the map lookup is gated on
-    // the cheap tabled bound first. This check comes before the depth-0
+    // Only states within MEET_DEPTH of solved can be in the meet hash,
+    // and those all have h <= MEET_DEPTH, so the lookup is gated on the
+    // cheap tabled bound first. This check comes before the depth-0
     // rejection so a solved state (tabled distance 0) is still accepted
     // with no depth left.
-    if (h <= 6) {
-      const pack = t.phase2Meet.get(meetKey(cp, ep, sp));
-      if (pack !== undefined) {
+    if (h <= MEET_DEPTH) {
+      const pack = meetLookup(t, meetKey(cp, ep, sp));
+      if (pack >= 0) {
         const len = unpackMeetInto(pack, this.meetBuf);
         if (len <= depth) {
           this.meetLen = len;
@@ -309,14 +340,12 @@ export class Solver {
     return -1;
   }
 
-  // Completes the phase-1 prefix currently in this.path1[0..len1): applies
-  // it to the reusable stage cube (no allocation) and runs phase 2 with
-  // iterative deepening up to maxDepth2. Returns the combined move list,
-  // or null.
-  private complete(cube: Cubie, len1: number, maxDepth2: number): number[] | null {
+  // Runs phase 2 on the cube currently held in this.stage (which must
+  // already have the phase-1 prefix of length len1 applied, with the
+  // prefix moves in path[0..len1)), with iterative deepening up to
+  // maxDepth2. Returns the combined move list, or null.
+  private finishStage(len1: number, maxDepth2: number, path: Int8Array): number[] | null {
     const t = this.tables;
-    copyCube(this.stage, cube);
-    for (let i = 0; i < len1; i++) applyMoveInPlace(this.stage, this.scratch, this.path1[i]);
     const cp = cornerPermOf(this.stage.cp);
     const ep = udEdgePermOf(this.stage.ep);
     const sp = slicePermOf(this.stage.ep);
@@ -325,11 +354,11 @@ export class Solver {
       t.pruneEpSp[ep * SLICE_PERM_N + sp],
     );
     for (let d2 = h2; d2 <= maxDepth2; d2++) {
-      if (this.aborted) return null;
+      if (this.aborted || this.leafAbort) return null;
       const used = this.search2meet(d2, cp, ep, sp, -1, -1, 0);
       if (used >= 0) {
         const out: number[] = [];
-        for (let i = 0; i < len1; i++) out.push(this.path1[i]);
+        for (let i = 0; i < len1; i++) out.push(path[i]);
         for (let i = 0; i < used; i++) out.push(this.path2[i]);
         // The meet suffix solves the stage from solved, so the moves
         // that finish the stage are its inverse sequence.
@@ -341,147 +370,440 @@ export class Solver {
     return null;
   }
 
-  // Finisher phase-1 nodes spent so far across all instances.
-  private finisherSpent = 0;
+  // Completes the phase-1 prefix in path[0..len1): applies it to the
+  // reusable stage cube (no allocation) and runs phase 2 under the
+  // caller's current budget state. Returns the combined move list,
+  // or null.
+  private complete(cube: Cubie, len1: number, maxDepth2: number): number[] | null {
+    return this.completeWithPath(cube, this.path1, len1, maxDepth2, 'main');
+  }
 
-  // Solves one frame's cube: a first complete solution, then the
-  // improvement pass under the given node budgets. The improvement pass
-  // only chases totals below `limit` (the best length known across all
-  // frames), which keeps later frames cheap once a good solution exists.
-  private solveFrame(
-    cube: Cubie, budget1: number, budget2: number, limit: number, depthCap: number,
-    ordered = false,
-  ): number[] {
-    const t = this.tables;
-    const flip = flipOf(cube.eo);
-    const twist = twistOf(cube.co);
-    const slice = sliceOf(cube.ep);
+  // mode 'first': the caller manages the (huge) phase-2 budget, no
+  // leaf cap. mode 'main': shared call budget plus the per-leaf cap.
+  // mode 'finisher': a fresh per-completion budget, no leaf cap.
+  private completeWithPath(
+    cube: Cubie, path: Int8Array, len1: number, maxDepth2: number,
+    mode: 'first' | 'main' | 'finisher',
+  ): number[] | null {
+    if (mode === 'finisher') {
+      this.nodes2 = 0;
+      this.aborted = false;
+      this.budget2 = FINISHER_PHASE2_NODES;
+      this.leafBudget2 = Number.MAX_SAFE_INTEGER;
+    } else if (mode === 'main') {
+      this.leafBudget2 = MAIN_LEAF_BUDGET2;
+    } else {
+      this.leafBudget2 = Number.MAX_SAFE_INTEGER;
+    }
+    this.leafStart2 = this.nodes2;
+    this.leafAbort = false;
+    copyCube(this.stage, cube);
+    for (let i = 0; i < len1; i++) applyMoveInPlace(this.stage, this.scratch, path[i]);
+    const out = this.finishStage(len1, maxDepth2, path);
+    if (mode === 'finisher') {
+      this.statsNodes2 += this.nodes2;
+      const wasAborted = this.aborted;
+      this.aborted = false;
+      return wasAborted ? null : out;
+    }
+    return out;
+  }
+
+  // A first complete solution for one frame's cube, with a far larger
+  // phase-2 budget than the improvement passes: this is the guaranteed
+  // fallback answer.
+  private firstSolution(frameCube: Cubie): number[] {
+    const flip = flipOf(frameCube.eo);
+    const twist = twistOf(frameCube.co);
+    const slice = sliceOf(frameCube.ep);
     const h1 = this.bound1(flip, twist, slice);
-
-    // Pass 1: a first complete solution (smallest phase-1 depth, then
-    // smallest phase-2 depth). This is the guaranteed fallback answer, so
-    // it runs with fresh counters and a far larger phase-2 budget than
-    // the improvement pass below.
-    this.nodes1 = 0;
     this.nodes2 = 0;
     this.aborted = false;
     this.budget2 = 100_000_000;
-    let best: number[] | null = null;
-    for (let d1 = h1; d1 <= depthCap && best === null; d1++) {
+    for (let d1 = h1; d1 <= MAX_DEPTH1; d1++) {
       const len1 = this.search1(d1, flip, twist, slice, -1, -1, 0);
       if (len1 < 0) continue;
-      const solution = this.complete(cube, len1, 24);
-      if (solution !== null) best = simplifyMoves(solution);
+      const solution = this.completeWithPath(frameCube, this.path1, len1, 24, 'first');
+      if (solution !== null) {
+        this.statsNodes2 += this.nodes2;
+        return simplifyMoves(solution);
+      }
     }
-    if (best === null) throw new Error('internal: no phase-1 solution found');
-
-    // Pass 2: improvement. Enumerate phase-1 prefixes by increasing length;
-    // complete each with phase 2 allowed at most (goal - len1) moves and
-    // keep the candidate when its simplified length actually improves on
-    // the best total. The phase-boundary merge can save one extra move,
-    // which is why phase 2 gets goal - len1 rather than goal - len1 - 1.
-    this.nodes1 = 0;
-    this.nodes2 = 0;
-    this.aborted = false;
-    this.budget1 = budget1;
-    this.budget2 = budget2;
-    let goal = Math.min(best.length, limit);
-    const enumerate = ordered ? this.enum1Ordered.bind(this) : this.enum1.bind(this);
-    for (let d1 = h1; d1 <= depthCap && d1 < goal && !this.aborted; d1++) {
-      enumerate(d1, flip, twist, slice, -1, -1, 0, () => {
-        const candidate = this.complete(cube, d1, goal - d1);
-        if (candidate !== null) {
-          const clean = simplifyMoves(candidate);
-          if (clean.length < best!.length) {
-            best = clean;
-            goal = Math.min(best.length, limit);
-          }
-        }
-        return !this.aborted && d1 < goal;
-      });
-    }
-
-    const check = applyMoves(cloneCube(cube), best);
-    if (!isSolved(check)) throw new Error('internal: solution does not solve the cube');
-    return best;
+    throw new Error('internal: no phase-1 solution found');
   }
 
-  // Solves the cube and returns the move list (move numbers 0..17),
-  // taking the shortest verified solution over all frames.
+  // Solves the cube and returns the move list (move numbers 0..17):
+  // a first solution from the identity frame, then the interleaved
+  // improvement pass over all six frames with a shared best length.
   solve(cube: Cubie): number[] {
     if (isSolved(cube)) return [];
-    let best: number[] | null = null;
 
-    const consider = (frame: Frame, solution: number[]) => {
-      const mapped = simplifyMoves(frame.back(solution));
-      if (best !== null && mapped.length >= best.length) return;
-      // The frame algebra was verified during development; verify again
-      // here so a wrong candidate can never replace a good one.
-      if (!isSolved(applyMoves(cloneCube(cube), mapped))) return;
-      best = mapped;
-    };
+    interface Ctx { frame: Frame; fc: Cubie; flip: number; twist: number; slice: number; h1: number }
+    const ctxs: Ctx[] = FRAMES.map((frame) => {
+      const fc = frame.fwd(cube);
+      const flip = flipOf(fc.eo);
+      const twist = twistOf(fc.co);
+      const slice = sliceOf(fc.ep);
+      return { frame, fc, flip, twist, slice, h1: this.bound1(flip, twist, slice) };
+    });
 
-    // Sweep A: every frame with a modest budget.
-    for (const frame of FRAMES) {
-      if (best !== null && best.length <= STOP_SWEEP_A) break;
-      consider(frame, this.solveFrame(
-        frame.fwd(cube),
-        SWEEP_A_PHASE1_NODES, SWEEP_A_PHASE2_NODES,
-        best === null ? Number.MAX_SAFE_INTEGER : best.length,
-        MAX_DEPTH1,
-      ));
+    const first = this.firstSolution(ctxs[0].fc);
+    let best = simplifyMoves(ctxs[0].frame.back(first));
+    if (!isSolved(applyMoves(cloneCube(cube), best))) {
+      throw new Error('internal: first solution does not solve the cube');
     }
-    if (best === null) throw new Error('internal: no frame produced a solution');
+    if (best.length <= EARLY_EXIT) return best;
 
-    // Sweep B: the plain frames again with a deeper budget, but only
-    // while the best solution is still long enough to be worth it.
-    if (best.length >= RUN_SWEEP_B_FROM && best.length < RUN_FINISHER_FROM) {
-      for (const frame of FRAMES_DEEP) {
-        if (best.length <= STOP_SWEEP_B) break;
-        consider(frame, this.solveFrame(
-          frame.fwd(cube),
-          SWEEP_B_PHASE1_NODES, SWEEP_B_PHASE2_NODES,
-          best.length,
-          MAX_DEPTH1,
-        ));
+    let minH1 = Number.MAX_SAFE_INTEGER;
+    for (const ctx of ctxs) minH1 = Math.min(minH1, ctx.h1);
+    // Visit frames in increasing phase-1 bound order at every depth:
+    // the most promising frame's improvements land earlier and tighten
+    // the shared goal for the expensive remaining frames (stronger
+    // snowball). The identity frame keeps index 0 for firstSolution;
+    // this order only drives the improvement pass.
+    const order = ctxs.slice().sort((a, b) => a.h1 - b.h1);
+
+    // Interleaved improvement: depth by depth, frame by frame, one
+    // shared goal. Any improvement tightens the goal for every frame
+    // that has not run yet at this depth (snowball pruning). The
+    // per-cube phase-1 cap sits just past the deepest improvement
+    // burst observed in development (~3.7M nodes); beyond it the
+    // finisher's bound-ordered search is the better tool.
+    let cubeNodes1 = 0;
+    outer:
+    for (let d1 = minH1; d1 <= MAX_DEPTH1 && d1 < best.length; d1++) {
+      for (const ctx of order) {
+        if (best.length <= MAIN_STOP) break outer;
+        if (ctx.h1 > d1) continue;
+        // The depth-12 calls are the most expensive in the pass and
+        // their only possible gain for a cube already at 17 is a
+        // single move; the finisher (which serves 17+ cubes) is the
+        // better place to hunt for it.
+        if (d1 >= MAX_DEPTH1 && best.length <= 17) continue;
+        this.nodes1 = 0;
+        this.nodes2 = 0;
+        this.aborted = false;
+        this.budget1 = d1 >= MAX_DEPTH1 ? MAIN_BUDGET1_DEEP : MAIN_BUDGET1_LOW;
+        this.budget2 = MAIN_BUDGET2;
+        const visit = () => {
+          const candidate = this.complete(ctx.fc, d1, best.length - d1);
+          if (candidate !== null) {
+            const clean = simplifyMoves(candidate);
+            if (clean.length <= best.length) {
+              const mapped = simplifyMoves(ctx.frame.back(clean));
+              if (mapped.length < best.length &&
+                  isSolved(applyMoves(cloneCube(cube), mapped))) {
+                best = mapped;
+              }
+            }
+          }
+          return !this.aborted && d1 < best.length;
+        };
+        if (d1 >= MAX_DEPTH1) {
+          this.enum1Ordered(d1, ctx.flip, ctx.twist, ctx.slice, -1, -1, 0, visit);
+        } else {
+          this.enum1(d1, ctx.flip, ctx.twist, ctx.slice, -1, -1, 0, visit);
+        }
+        this.statsNodes1 += this.nodes1;
+        this.statsNodes2 += this.nodes2;
+        cubeNodes1 += this.nodes1;
+        if (cubeNodes1 > MAIN_BUDGET1_CUBE) break outer;
       }
     }
 
-    const check = applyMoves(cloneCube(cube), best);
-    if (!isSolved(check)) throw new Error('internal: solution does not solve the cube');
+    if (!isSolved(applyMoves(cloneCube(cube), best))) {
+      throw new Error('internal: solution does not solve the cube');
+    }
     return best;
   }
 
-  // Second-pass improvement for a cube that stayed long, called by
-  // main.ts after every instance has a first-pass answer: runs the
-  // bound-ordered finisher frames (phase-1 prefixes one move deeper than
-  // the usual cap — some cubes only enter the subgroup late, and their
-  // short solutions hide behind depth-13 splits whose prefixes the
-  // fixed-order enumeration reaches too late under any affordable
-  // budget) while the run-wide finisher allowance lasts. Returns a
-  // strictly shorter verified solution, or null.
-  improve(cube: Cubie, currentBest: number): number[] | null {
-    if (currentBest < RUN_FINISHER_FROM) return null;
-    let best: number[] | null = null;
-    let bestLen = currentBest;
-    for (const frame of FRAMES_C) {
-      if (bestLen <= STOP_FINISHER) break;
-      const allowance = FINISHER_RUN_ALLOWANCE - this.finisherSpent;
-      if (allowance <= 0) break;
-      const solution = this.solveFrame(
-        frame.fwd(cube),
-        Math.min(FINISHER_PHASE1_NODES, allowance), FINISHER_PHASE2_NODES,
-        bestLen,
-        MAX_DEPTH1 + 1,
-        true,
-      );
-      this.finisherSpent += this.nodes1;
-      const mapped = simplifyMoves(frame.back(solution));
-      if (mapped.length >= bestLen) continue;
-      if (!isSolved(applyMoves(cloneCube(cube), mapped))) continue;
-      best = mapped;
-      bestLen = mapped.length;
+  // Round-robin finisher over the instances that stayed long. Each
+  // item's moves are improved in place. Cubes are served worst-first
+  // in fixed quanta, rotating through all six frames, until the total
+  // node budget is spent or every cube is at POLISH_TARGET or better.
+  polish(items: { cube: Cubie; moves: number[] }[], totalNodes: number): number {
+    interface PState {
+      idx: number;
+      cube: Cubie;
+      best: number[];
+      goalObj: { goal: number };
+      searches: (OrderedSearch | null)[];
+      cursor: number;
+      serves: number;
+      done: boolean;
     }
-    return best;
+    const states: PState[] = [];
+    items.forEach((item, idx) => {
+      if (item.moves.length < POLISH_FROM) return;
+      states.push({
+        idx, cube: item.cube, best: item.moves,
+        goalObj: { goal: item.moves.length },
+        // Frame rotation starts at rotX (index 1), the frame that
+        // historically cracks the stubborn cubes, then cycles.
+        searches: new Array(6).fill(null), cursor: 1, serves: 0, done: false,
+      });
+    });
+
+    let spent = 0;
+    while (spent < totalNodes) {
+      const active = states.filter((p) => !p.done && p.best.length > POLISH_TARGET);
+      if (active.length === 0) break;
+      active.sort((a, b) => b.best.length - a.best.length || a.idx - b.idx);
+      let progressed = false;
+      for (const p of active) {
+        if (spent >= totalNodes) break;
+        // Serve the cube's current frame; rotate to the next frame
+        // only after this one had several quanta, exhausted, or
+        // produced an improvement. (Rotating every quantum spreads
+        // the budget so thinly that no frame ever reaches depth 13.)
+        let search: OrderedSearch | null = null;
+        for (let tries = 0; tries < 6; tries++) {
+          const fi = p.cursor;
+          if (p.searches[fi] === null) {
+            p.searches[fi] = new OrderedSearch(this, fi, FRAMES[fi].fwd(p.cube), p.goalObj);
+          }
+          const cand = p.searches[fi]!;
+          if (!cand.exhausted) { search = cand; break; }
+          p.cursor = (p.cursor + 1) % FRAMES.length;
+          p.serves = 0;
+        }
+        if (search === null) { p.done = true; continue; }
+        const used = search.run(FINISHER_QUANTUM);
+        spent += used;
+        if (used > 0) progressed = true;
+        let improved = false;
+        if (search.bestFound !== null) {
+          const found = search.bestFound;
+          search.bestFound = null;
+          const mapped = simplifyMoves(FRAMES[search.frameIdx].back(found));
+          if (mapped.length < p.best.length &&
+              isSolved(applyMoves(cloneCube(p.cube), mapped))) {
+            p.best = mapped;
+            items[p.idx].moves = mapped;
+            p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
+            improved = true;
+          }
+        }
+        p.serves++;
+        if (search.exhausted || improved || p.serves >= 3) {
+          p.cursor = (p.cursor + 1) % FRAMES.length;
+          p.serves = 0;
+        }
+        if (p.best.length <= POLISH_TARGET) p.done = true;
+      }
+      if (!progressed) break;
+    }
+    return spent;
+  }
+
+  // Hooks for OrderedSearch: the tables, the stage based completion,
+  // and the bound. (Module-internal by convention.)
+  get searchTables(): Tables { return this.tables; }
+  boundPublic(flip: number, twist: number, slice: number): number {
+    return this.bound1(flip, twist, slice);
+  }
+  completeFromPath(cube: Cubie, path: Int8Array, len1: number, maxDepth2: number): number[] | null {
+    return this.completeWithPath(cube, path, len1, maxDepth2, 'finisher');
+  }
+}
+
+// Resumable bound-ordered phase-1 enumeration at depths up to
+// FINISHER_DEPTH for one frame of one cube. The explicit stack (child
+// lists and coordinates per level, plus the move path) lets the
+// search stop after a fixed node quantum and resume exactly where it
+// stopped, which is what makes fair round-robin scheduling possible.
+export class OrderedSearch {
+  readonly frameIdx: number;
+  exhausted = false;
+  bestFound: number[] | null = null;
+  dbgLeaves = 0;
+  dbgCompletes = 0;
+  dbgState(): string {
+    return `d1=${this.d1} depth=${this.depth} exhausted=${this.exhausted}`;
+  }
+
+  private solver: Solver;
+  private frameCube: Cubie;
+  private goalObj: { goal: number };
+  private rootFlip: number;
+  private rootTwist: number;
+  private rootSlice: number;
+  private h1: number;
+
+  private started = false;
+  private d1 = 0;
+  private depth = 0;
+  private needEnter = true;
+  // This search's own phase-1 path buffer. (Sharing the solver's
+  // buffer across interleaved searches corrupts their prefixes.)
+  // The stage cube is deliberately NOT maintained incrementally:
+  // applying/inverting a move on every tree edge costs far more than
+  // rebuilding the stage from the path at the rare leaves.
+  private path = new Int8Array(16);
+  private coordF = new Int32Array(16);
+  private coordT = new Int32Array(16);
+  private coordS = new Int32Array(16);
+  private kidMove = new Int32Array(16 * 18);
+  private kidFlip = new Int32Array(16 * 18);
+  private kidTwist = new Int32Array(16 * 18);
+  private kidSlice = new Int32Array(16 * 18);
+  private kidBound = new Int32Array(16 * 18);
+  private kidCount = new Int32Array(16);
+  private kidPtr = new Int32Array(16);
+
+  constructor(solver: Solver, frameIdx: number, frameCube: Cubie, goalObj: { goal: number }) {
+    this.solver = solver;
+    this.frameIdx = frameIdx;
+    this.frameCube = frameCube;
+    this.goalObj = goalObj;
+    this.rootFlip = flipOf(frameCube.eo);
+    this.rootTwist = twistOf(frameCube.co);
+    this.rootSlice = sliceOf(frameCube.ep);
+    this.h1 = solver.boundPublic(this.rootFlip, this.rootTwist, this.rootSlice);
+  }
+
+  private reset(): void {
+    this.depth = 0;
+    this.coordF[0] = this.rootFlip;
+    this.coordT[0] = this.rootTwist;
+    this.coordS[0] = this.rootSlice;
+    this.needEnter = true;
+  }
+
+  private advance(): boolean {
+    this.d1++;
+    if (this.d1 > FINISHER_DEPTH || this.d1 >= this.goalObj.goal) {
+      this.exhausted = true;
+      return false;
+    }
+    this.reset();
+    return true;
+  }
+
+  private backtrack(): boolean {
+    if (this.depth === 0) return false;
+    this.depth--;
+    return true;
+  }
+
+  // Generates the sorted child list for the node at the current depth.
+  private generateKids(): void {
+    const t = this.solver.searchTables;
+    const at = this.depth;
+    const rem = this.d1 - at;
+    const flip = this.coordF[at];
+    const twist = this.coordT[at];
+    const slice = this.coordS[at];
+    const path = this.path;
+    const prevFace = at >= 1 ? ((path[at - 1] / 3) | 0) : -1;
+    const prevPrevFace = at >= 2 ? ((path[at - 2] / 3) | 0) : -1;
+    const base = at * 18;
+    let n = 0;
+    for (let face = 0; face < 6; face++) {
+      if (!moveAllowed(face, prevFace, prevPrevFace)) continue;
+      for (let power = 0; power < 3; power++) {
+        const m = face * 3 + power;
+        if (rem === 1 && G1[m]) continue; // last-step subgroup block
+        const nf = t.flipMove[flip * 18 + m];
+        const ns = t.sliceMove[slice * 18 + m];
+        const hF = t.pruneFlipSlice[nf * SLICE_N + ns];
+        if (hF > rem - 1) continue;
+        const nt = t.twistMove[twist * 18 + m];
+        const hT = t.pruneTwistSlice[nt * SLICE_N + ns];
+        let h = Math.max(hF, hT);
+        if (h > rem - 1) continue;
+        const s = t.twistSymToRep[nt];
+        const hTF = t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]];
+        if (hTF > h) h = hTF;
+        if (h > rem - 1) continue;
+        const j = base + n++;
+        this.kidMove[j] = m;
+        this.kidFlip[j] = nf;
+        this.kidTwist[j] = nt;
+        this.kidSlice[j] = ns;
+        this.kidBound[j] = h;
+      }
+    }
+    // Insertion sort by bound, ascending (n <= 18).
+    for (let i = 1; i < n; i++) {
+      const km = this.kidMove[base + i];
+      const kf = this.kidFlip[base + i];
+      const kt = this.kidTwist[base + i];
+      const ks = this.kidSlice[base + i];
+      const kh = this.kidBound[base + i];
+      let j = i - 1;
+      while (j >= 0 && this.kidBound[base + j] > kh) {
+        this.kidMove[base + j + 1] = this.kidMove[base + j];
+        this.kidFlip[base + j + 1] = this.kidFlip[base + j];
+        this.kidTwist[base + j + 1] = this.kidTwist[base + j];
+        this.kidSlice[base + j + 1] = this.kidSlice[base + j];
+        this.kidBound[base + j + 1] = this.kidBound[base + j];
+        j--;
+      }
+      this.kidMove[base + j + 1] = km;
+      this.kidFlip[base + j + 1] = kf;
+      this.kidTwist[base + j + 1] = kt;
+      this.kidSlice[base + j + 1] = ks;
+      this.kidBound[base + j + 1] = kh;
+    }
+    this.kidCount[at] = n;
+    this.kidPtr[at] = 0;
+  }
+
+  // Runs the enumeration for at most `quantum` phase-1 nodes. Returns
+  // the number of nodes consumed. Stops early when an improvement is
+  // found (bestFound set) or the search space is exhausted.
+  run(quantum: number): number {
+    if (this.exhausted) return 0;
+    if (!this.started) {
+      this.started = true;
+      this.d1 = this.h1;
+      if (this.d1 >= this.goalObj.goal || this.d1 > FINISHER_DEPTH) {
+        this.exhausted = true;
+        return 0;
+      }
+      this.reset();
+    }
+    let used = 0;
+    while (used < quantum) {
+      if (this.needEnter) {
+        used++;
+        this.needEnter = false;
+        const at = this.depth;
+        if (at === this.d1) {
+          // Leaf: the prefix ends in the subgroup exactly when its
+          // bound is 0 (guaranteed for generated children; checked
+          // here for the root and for safety).
+          this.dbgLeaves++;
+          if (this.solver.boundPublic(this.coordF[at], this.coordT[at], this.coordS[at]) === 0) {
+            this.dbgCompletes++;
+            const cand = this.solver.completeFromPath(this.frameCube, this.path, at, this.goalObj.goal - at);
+            if (cand !== null) {
+              const clean = simplifyMoves(cand);
+              if (clean.length < this.goalObj.goal) {
+                this.bestFound = clean;
+                return used;
+              }
+            }
+          }
+          if (!this.backtrack() && !this.advance()) break;
+          continue;
+        }
+        this.generateKids();
+      }
+      if (this.kidPtr[this.depth] < this.kidCount[this.depth]) {
+        const at = this.depth;
+        const j = at * 18 + this.kidPtr[at]++;
+        this.path[at] = this.kidMove[j];
+        this.depth++;
+        this.coordF[this.depth] = this.kidFlip[j];
+        this.coordT[this.depth] = this.kidTwist[j];
+        this.coordS[this.depth] = this.kidSlice[j];
+        this.needEnter = true;
+      } else {
+        if (!this.backtrack() && !this.advance()) break;
+      }
+    }
+    return used;
   }
 }

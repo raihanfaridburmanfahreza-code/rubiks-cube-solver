@@ -243,6 +243,8 @@ export function moveToken(m: number): string {
   return power === 0 ? face : power === 1 ? face + '2' : face + "'";
 }
 
+export { CORNER_FACELET, EDGE_FACELET, CORNER_COLOR, EDGE_COLOR };
+
 // Merges neighbouring turns of the same face (e.g. U followed by U2 becomes
 // U') and drops cancellations, until the sequence is stable.
 export function simplifyMoves(moves: ArrayLike<number>): number[] {

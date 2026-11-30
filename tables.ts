@@ -1,8 +1,22 @@
 // Coordinates, move tables and pruning tables for a two-phase search,
 // generated at startup from the cubie model in cube.ts. Everything is
 // derived deterministically; nothing is read from disk or the clock.
+//
+// V5 build notes: every table is a flat TypedArray. Move tables are built
+// by composing decoded coordinate arrays with the 18 move cubes (no cubie
+// cloning), the pruning tables by closure-free BFS loops, and the phase-1
+// twist/flip bound uses the 8 diagonal U/D-axis symmetries: twist has 324
+// symmetry classes under them, so the exact twist x flip distance table
+// needs just 324 x 2048 entries and stays cache-resident. (The 8
+// axis-swapping symmetries are not used: they exchange the F and R faces,
+// under which the flip coordinate's F/B primary-sticker convention is
+// not preserved, so the pair distance is not invariant under them.) The
+// phase-2 meet table is a flat open-addressing hash instead of a Map.
 
-import { solvedCube, cloneCube, applyMove } from './cube.ts';
+import {
+  solvedCube, applyMove, multiply, FACE_MOVES, toFacelets,
+  CORNER_FACELET, EDGE_FACELET, EDGE_COLOR,
+} from './cube.ts';
 import type { Cubie } from './cube.ts';
 
 // ---------- coordinate encodings ----------
@@ -110,7 +124,7 @@ export function slicePermOf(ep: Uint8Array): number {
   return permOf(seq, 4);
 }
 
-// ---------- tables ----------
+// ---------- dimensions ----------
 
 export const TWIST_N = 2187;
 export const FLIP_N = 2048;
@@ -122,9 +136,10 @@ export const SLICE_PERM_N = 24;
 export const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
 
 // Meet-in-the-middle for phase 2: every subgroup state within MEET_DEPTH
-// moves of solved is enumerated at startup. The map value is one shortest
-// move sequence from solved to that state, packed base-11 with digit =
-// PHASE2_MOVES slot + 1 and the least significant digit the first move.
+// moves of solved is enumerated at startup into a flat hash. The stored
+// value is one shortest move sequence from solved to that state, packed
+// base-11 with digit = PHASE2_MOVES slot + 1, least significant digit
+// first.
 export const MEET_DEPTH = 6;
 
 export function meetKey(cp: number, ep: number, sp: number): number {
@@ -142,59 +157,78 @@ export interface Tables {
   pruneFlipSlice: Uint8Array;
   pruneCpSp: Uint8Array;
   pruneEpSp: Uint8Array;
-  phase2Meet: Map<number, number>;
+  // Exact twist x flip distances, compressed by the 8 diagonal symmetries:
+  // index [twistClass * FLIP_N + flipBySym[flip][symToRep]]. Lookup:
+  //   s = twistSymToRep[twist]
+  //   pruneTwistFlip[twistClassOf[twist] * FLIP_N + flipBySym[flip * 8 + s]]
+  pruneTwistFlip: Uint8Array;
+  twistClassOf: Uint16Array;
+  twistSymToRep: Uint8Array;
+  twistBySym: Uint16Array;
+  flipBySym: Uint16Array;
+  meetKeys: Float64Array;
+  meetVals: Uint32Array;
+  meetMask: number;
 }
 
-function repCube(mutate: (c: Cubie) => void): Cubie {
-  const c = solvedCube();
-  mutate(c);
-  return c;
-}
-
-function bfsPrune(
-  size: number,
-  start: number,
-  transitions: (state: number, visit: (next: number) => void) => void,
-): Uint8Array {
-  const dist = new Uint8Array(size).fill(255);
-  const queue = new Int32Array(size);
-  let head = 0;
-  let tail = 0;
-  dist[start] = 0;
-  queue[tail++] = start;
-  while (head < tail) {
-    const state = queue[head++];
-    const d = dist[state] + 1;
-    transitions(state, (next) => {
-      if (dist[next] === 255) {
-        dist[next] = d;
-        queue[tail++] = next;
-      }
-    });
+// Probes the flat meet hash; returns the packed move sequence or -1.
+export function meetLookup(t: Tables, key: number): number {
+  let h = (Math.imul(key % 4294967296, 2654435761) ^
+    Math.imul(((key / 4294967296) | 0) + 1, 2246822519)) & t.meetMask;
+  for (;;) {
+    const k = t.meetKeys[h];
+    if (k === -1) return -1;
+    if (k === key) return t.meetVals[h];
+    h = (h + 1) & t.meetMask;
   }
-  return dist;
 }
 
-export function buildTables(): Tables {
-  const permScratch: number[] = new Array(8);
+// ---------- move tables by coordinate composition ----------
 
-  // Move tables: apply each move to a representative cube of every
-  // coordinate value and read the coordinate back.
+// The 18 moves as cubie cubes (quarter, half, counter-quarter per face),
+// composed from the six face turns with the model's own multiply.
+function buildMoveCubes(): Cubie[] {
+  const out: Cubie[] = [];
+  for (let face = 0; face < 6; face++) {
+    const q = FACE_MOVES[face];
+    const h = multiply(q, q);
+    out.push(q, h, multiply(h, q));
+  }
+  return out;
+}
+
+function buildMoveTables(moves: Cubie[]) {
+  const coArr = new Uint8Array(8);
+  const eoArr = new Uint8Array(12);
+  const epArr = new Uint8Array(12);
+  const permArr: number[] = new Array(8);
+  const compArr: number[] = new Array(8);
+
   const twistMove = new Uint16Array(TWIST_N * 18);
   for (let t = 0; t < TWIST_N; t++) {
-    const rep = repCube((c) => decodeTwist(t, c.co));
+    decodeTwist(t, coArr);
     for (let m = 0; m < 18; m++) {
-      const moved = applyMove(cloneCube(rep), m);
-      twistMove[t * 18 + m] = twistOf(moved.co);
+      const mc = moves[m];
+      for (let i = 0; i < 8; i++) {
+        permArr[i] = (coArr[mc.cp[i]] + mc.co[i]) % 3;
+      }
+      let idx = 0;
+      for (let i = 0; i < 7; i++) idx = idx * 3 + permArr[i];
+      twistMove[t * 18 + m] = idx;
     }
   }
 
   const flipMove = new Uint16Array(FLIP_N * 18);
+  const comp12: number[] = new Array(12);
   for (let f = 0; f < FLIP_N; f++) {
-    const rep = repCube((c) => decodeFlip(f, c.eo));
     for (let m = 0; m < 18; m++) {
-      const moved = applyMove(cloneCube(rep), m);
-      flipMove[f * 18 + m] = flipOf(moved.eo);
+      const mc = moves[m];
+      // The orientation at new position i comes from the cubie the move
+      // brings there (position mc.ep[i]) plus the move's own delta.
+      for (let i = 0; i < 12; i++) comp12[i] = (decodeFlipAt(f, mc.ep[i]) + mc.eo[i]) & 1;
+      let idx = 0;
+      for (let i = 0; i < 11; i++) idx = idx * 2 + comp12[i];
+      flipMove[f * 18 + m] = idx;
     }
   }
 
@@ -202,93 +236,361 @@ export function buildTables(): Tables {
   const slicePos: number[] = new Array(4);
   for (let s = 0; s < SLICE_N; s++) {
     decodeSlice(s, slicePos);
-    const rep = repCube((c) => {
-      const inSlice = new Array<boolean>(12).fill(false);
-      for (const p of slicePos) inSlice[p] = true;
-      let nextEdge = 0;
-      let nextSlice = 0;
-      for (let i = 0; i < 12; i++) {
-        if (inSlice[i]) c.ep[i] = 8 + nextSlice++;
-        else c.ep[i] = nextEdge++;
-      }
-    });
+    const inSlice = new Array<boolean>(12).fill(false);
+    for (const p of slicePos) inSlice[p] = true;
+    let nextEdge = 0;
+    let nextSlice = 0;
+    for (let i = 0; i < 12; i++) {
+      epArr[i] = inSlice[i] ? 8 + nextSlice++ : nextEdge++;
+    }
     for (let m = 0; m < 18; m++) {
-      const moved = applyMove(cloneCube(rep), m);
-      sliceMove[s * 18 + m] = sliceOf(moved.ep);
+      const mc = moves[m];
+      for (let i = 0; i < 12; i++) compArr[i] = epArr[mc.ep[i]];
+      sliceMove[s * 18 + m] = sliceOfArr(compArr);
     }
   }
 
   // Phase-2 move tables, indexed by slot into PHASE2_MOVES.
   const cpMove = new Uint16Array(PERM_N * 10);
   const epMove = new Uint16Array(PERM_N * 10);
-  const spMove = new Uint16Array(SLICE_PERM_N * 10);
   for (let p = 0; p < PERM_N; p++) {
-    decodePerm(p, 8, permScratch);
-    const repC = repCube((c) => {
-      for (let i = 0; i < 8; i++) c.cp[i] = permScratch[i];
-    });
-    const repE = repCube((c) => {
-      for (let i = 0; i < 8; i++) c.ep[i] = permScratch[i];
-    });
+    decodePerm(p, 8, permArr);
     for (let k = 0; k < 10; k++) {
-      cpMove[p * 10 + k] = cornerPermOf(applyMove(cloneCube(repC), PHASE2_MOVES[k]).cp);
-      epMove[p * 10 + k] = udEdgePermOf(applyMove(cloneCube(repE), PHASE2_MOVES[k]).ep);
+      const mc = moves[PHASE2_MOVES[k]];
+      for (let i = 0; i < 8; i++) compArr[i] = permArr[mc.cp[i]];
+      cpMove[p * 10 + k] = permOf(compArr, 8);
+      for (let i = 0; i < 8; i++) compArr[i] = permArr[mc.ep[i]];
+      epMove[p * 10 + k] = permOf(compArr, 8);
     }
   }
+  const spMove = new Uint16Array(SLICE_PERM_N * 10);
+  const seq4: number[] = new Array(4);
   for (let s = 0; s < SLICE_PERM_N; s++) {
-    decodePerm(s, 4, permScratch);
-    const rep = repCube((c) => {
-      for (let i = 0; i < 4; i++) c.ep[8 + i] = 8 + permScratch[i];
-    });
+    decodePerm(s, 4, permArr);
     for (let k = 0; k < 10; k++) {
-      spMove[s * 10 + k] = slicePermOf(applyMove(cloneCube(rep), PHASE2_MOVES[k]).ep);
+      const mc = moves[PHASE2_MOVES[k]];
+      for (let i = 0; i < 4; i++) seq4[i] = permArr[mc.ep[8 + i] - 8];
+      spMove[s * 10 + k] = permOf(seq4, 4);
     }
   }
-  // Pruning tables: BFS distances over pairs of coordinates.
-  const pruneTwistSlice = bfsPrune(TWIST_N * SLICE_N, SLICE_GOAL, (state, visit) => {
-    const twist = (state / SLICE_N) | 0;
-    const slice = state % SLICE_N;
-    for (let m = 0; m < 18; m++) {
-      visit(twistMove[twist * 18 + m] * SLICE_N + sliceMove[slice * 18 + m]);
-    }
-  });
+  return { twistMove, flipMove, sliceMove, cpMove, epMove, spMove };
+}
 
-  const pruneFlipSlice = bfsPrune(FLIP_N * SLICE_N, SLICE_GOAL, (state, visit) => {
-    const flip = (state / SLICE_N) | 0;
-    const slice = state % SLICE_N;
-    for (let m = 0; m < 18; m++) {
-      visit(flipMove[flip * 18 + m] * SLICE_N + sliceMove[slice * 18 + m]);
-    }
-  });
+// flipOf of the orientation array obtained by decoding f, read at one
+// position: decodeFlip writes eo[11] as the parity bit; position values
+// are just the bits of f for positions 0..10 and parity for 11.
+function decodeFlipAt(f: number, pos: number): number {
+  if (pos < 11) return (f >> (10 - pos)) & 1;
+  let parity = 0;
+  let x = f;
+  while (x) { parity ^= x & 1; x >>= 1; }
+  return parity;
+}
 
-  const pruneCpSp = bfsPrune(PERM_N * SLICE_PERM_N, 0, (state, visit) => {
-    const cp = (state / SLICE_PERM_N) | 0;
-    const sp = state % SLICE_PERM_N;
-    for (let k = 0; k < 10; k++) {
-      visit(cpMove[cp * 10 + k] * SLICE_PERM_N + spMove[sp * 10 + k]);
-    }
-  });
+function sliceOfArr(ep: ArrayLike<number>): number {
+  const pos: number[] = [];
+  for (let i = 0; i < 12; i++) if (ep[i] >= 8) pos.push(i);
+  return choose(pos[0], 1) + choose(pos[1], 2) + choose(pos[2], 3) + choose(pos[3], 4);
+}
 
-  const pruneEpSp = bfsPrune(PERM_N * SLICE_PERM_N, 0, (state, visit) => {
-    const ep = (state / SLICE_PERM_N) | 0;
-    const sp = state % SLICE_PERM_N;
-    for (let k = 0; k < 10; k++) {
-      visit(epMove[ep * 10 + k] * SLICE_PERM_N + spMove[sp * 10 + k]);
-    }
-  });
+// ---------- flat BFS pruning tables ----------
 
-  // Meet-in-the-middle table for phase 2 (see MEET_DEPTH). The search
-  // uses the same move-order pruning as the solver; every shortest
-  // sequence has an order-canonical form of the same length, so the
-  // first sequence recorded for a state (depths are tried in increasing
-  // order) is a shortest one.
-  const phase2Meet = new Map<number, number>();
-  const meetDfs = (
+// Exact BFS distances over the product of two coordinates. aMove/bMove
+// are flat move tables with `stride` entries per coordinate value.
+function bfsPair(
+  sizeA: number, sizeB: number,
+  aMove: Uint16Array, bMove: Uint16Array, stride: number,
+  startA: number, startB: number,
+): Uint8Array {
+  const size = sizeA * sizeB;
+  const dist = new Uint8Array(size).fill(255);
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  const start = startA * sizeB + startB;
+  dist[start] = 0;
+  queue[tail++] = start;
+  while (head < tail) {
+    const state = queue[head++];
+    const a = (state / sizeB) | 0;
+    const b = state - a * sizeB;
+    const d = dist[state] + 1;
+    const aBase = a * stride;
+    const bBase = b * stride;
+    for (let m = 0; m < stride; m++) {
+      const next = aMove[aBase + m] * sizeB + bMove[bBase + m];
+      if (dist[next] === 255) {
+        dist[next] = d;
+        queue[tail++] = next;
+      }
+    }
+  }
+  return dist;
+}
+
+// ---------- the 8 diagonal symmetries and the twist/flip table ----------
+
+// The diagonal symmetries of the cube that keep the U/D axis setwise:
+// each axis may flip sign (8 signed diagonal matrices). They act on
+// facelets geometrically: each facelet has a 3D
+// position and an outward normal, both read off the facelet tables in
+// cube.ts, and a symmetry sends (position, normal) to (M*position,
+// M*normal). Applying a symmetry to a representative cube's facelets and
+// re-reading the orientation coordinates gives the induced action on the
+// twist and flip coordinates directly, mirrors included, because the
+// re-read only asks which slot of each position holds the U/D-coloured
+// sticker (corners) or the primary-coloured sticker (edges).
+
+const LETTER_IDX: Record<string, number> = { U: 0, R: 1, F: 2, D: 3, L: 4, B: 5 };
+// Face order in the facelet string is U, R, F, D, L, B; normals as
+// (axis, sign) with axes x=0, y=1, z=2.
+const FACE_AXIS = [1, 0, 2, 1, 0, 2];
+const FACE_SIGN = [1, 1, 1, -1, -1, -1];
+
+function namePos(name: string): [number, number, number] {
+  const x = name.includes('R') ? 1 : name.includes('L') ? -1 : 0;
+  const y = name.includes('U') ? 1 : name.includes('D') ? -1 : 0;
+  const z = name.includes('F') ? 1 : name.includes('B') ? -1 : 0;
+  return [x, y, z];
+}
+
+interface SymTables {
+  twistBySym: Uint16Array; // [twist * 8 + s]
+  flipBySym: Uint16Array; // [flip * 8 + s]
+  twistClassOf: Uint16Array;
+  twistRepOfClass: Uint16Array;
+  twistSymToRep: Uint8Array;
+  classCount: number;
+}
+
+function buildSymTables(): SymTables {
+  // Facelet geometry: position key (x+1) + (y+1)*3 + (z+1)*9 and normal
+  // key axis*2 + (sign < 0 ? 1 : 0) for each of the 54 facelets.
+  const posKey = new Int16Array(54);
+  const normKey = new Int16Array(54);
+  const faceletAt = new Int16Array(27 * 6).fill(-1);
+  const setFacelet = (f: number, pos: [number, number, number], face: number) => {
+    posKey[f] = (pos[0] + 1) + (pos[1] + 1) * 3 + (pos[2] + 1) * 9;
+    normKey[f] = FACE_AXIS[face] * 2 + (FACE_SIGN[face] < 0 ? 1 : 0);
+    faceletAt[posKey[f] * 6 + normKey[f]] = f;
+  };
+  const cornerNames = ['URF', 'UFL', 'ULB', 'UBR', 'DFR', 'DLF', 'DBL', 'DRB'];
+  for (let i = 0; i < 8; i++) {
+    const pos = namePos(cornerNames[i]);
+    for (let n = 0; n < 3; n++) {
+      const f = CORNER_FACELET[i][n];
+      setFacelet(f, pos, (f / 9) | 0);
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    const pos = namePos(EDGE_COLOR[i]);
+    for (let n = 0; n < 2; n++) {
+      const f = EDGE_FACELET[i][n];
+      setFacelet(f, pos, (f / 9) | 0);
+    }
+  }
+  for (let face = 0; face < 6; face++) {
+    const pos: [number, number, number] = [0, 0, 0];
+    pos[FACE_AXIS[face]] = FACE_SIGN[face];
+    setFacelet(face * 9 + 4, pos, face);
+  }
+
+  // The 16 symmetry facelet permutations: perm[f] = where f's sticker
+  // goes. A symmetry acts on a state by conjugation, which on facelets
+  // is: permute the stickers geometrically AND rename every colour by
+  // the image of its home face (cmap[letterIdx] = new letterIdx). The
+  // renaming is what keeps the solved cube fixed; without it the x/z
+  // swapping symmetries would move the colour scheme itself.
+  const FACE_LETTERS = 'URFDLB';
+  const perms: Int16Array[] = [];
+  const cmaps: Int16Array[] = [];
+  for (let swap = 0; swap < 1; swap++) {
+    for (let sx = -1; sx <= 1; sx += 2) {
+      for (let sy = -1; sy <= 1; sy += 2) {
+        for (let sz = -1; sz <= 1; sz += 2) {
+          const ma = swap ? [2, 1, 0] : [0, 1, 2]; // target axis per source axis
+          const ms = [sx, sy, sz];
+          const perm = new Int16Array(54);
+          for (let f = 0; f < 54; f++) {
+            const pk = posKey[f];
+            const p = [(pk % 3) - 1, (((pk / 3) | 0) % 3) - 1, ((pk / 9) | 0) - 1];
+            const nk = normKey[f];
+            const nAxis = (nk / 2) | 0;
+            const nSign = nk % 2 === 1 ? -1 : 1;
+            const p2 = [0, 0, 0];
+            for (let a = 0; a < 3; a++) p2[ma[a]] = ms[a] * p[a];
+            const n2 = [0, 0, 0];
+            n2[ma[nAxis]] = ms[nAxis] * nSign;
+            const pk2 = (p2[0] + 1) + (p2[1] + 1) * 3 + (p2[2] + 1) * 9;
+            const na2 = n2[0] !== 0 ? 0 : n2[1] !== 0 ? 1 : 2;
+            const nk2 = na2 * 2 + (n2[na2] < 0 ? 1 : 0);
+            perm[f] = faceletAt[pk2 * 6 + nk2];
+          }
+          perms.push(perm);
+          const cmap = new Int16Array(6);
+          for (let face = 0; face < 6; face++) {
+            const v = [0, 0, 0];
+            v[FACE_AXIS[face]] = FACE_SIGN[face];
+            const v2 = [0, 0, 0];
+            for (let a = 0; a < 3; a++) v2[ma[a]] = ms[a] * v[a];
+            const na = v2[0] !== 0 ? 0 : v2[1] !== 0 ? 1 : 2;
+            for (let b = 0; b < 6; b++) {
+              if (FACE_AXIS[b] === na && FACE_SIGN[b] === v2[na]) cmap[face] = b;
+            }
+          }
+          cmaps.push(cmap);
+        }
+      }
+    }
+  }
+
+  // Edge cubie lookup by its (unordered) pair of colour letters.
+  const edgeBySet = new Int16Array(36).fill(-1);
+  for (let j = 0; j < 12; j++) {
+    const a = LETTER_IDX[EDGE_COLOR[j][0]];
+    const b = LETTER_IDX[EDGE_COLOR[j][1]];
+    edgeBySet[Math.min(a, b) * 6 + Math.max(a, b)] = j;
+  }
+
+  const chars = new Array<string>(54);
+  const out = new Array<string>(54);
+  const coArr = new Uint8Array(8);
+  const eoArr = new Uint8Array(12);
+
+  // Reads the orientation coordinates of a facelet string held in `out`.
+  const parseOri = (): void => {
+    for (let i = 0; i < 8; i++) {
+      const slots = CORNER_FACELET[i];
+      let ori = 0;
+      for (let n = 0; n < 3; n++) {
+        const ch = out[slots[n]];
+        if (ch === 'U' || ch === 'D') { ori = n; break; }
+      }
+      coArr[i] = ori;
+    }
+    for (let i = 0; i < 12; i++) {
+      const slots = EDGE_FACELET[i];
+      const l0 = out[slots[0]];
+      const l1 = out[slots[1]];
+      const a = LETTER_IDX[l0];
+      const b = LETTER_IDX[l1];
+      const j = edgeBySet[Math.min(a, b) * 6 + Math.max(a, b)];
+      eoArr[i] = l0 === EDGE_COLOR[j][0] ? 0 : 1;
+    }
+  };
+
+  const twistBySym = new Uint16Array(TWIST_N * 8);
+  for (let t = 0; t < TWIST_N; t++) {
+    const rep = solvedCube();
+    decodeTwist(t, rep.co);
+    const str = toFacelets(rep);
+    for (let f = 0; f < 54; f++) chars[f] = str[f];
+    for (let s = 0; s < 8; s++) {
+      const perm = perms[s];
+      const cmap = cmaps[s];
+      for (let f = 0; f < 54; f++) out[perm[f]] = FACE_LETTERS[cmap[LETTER_IDX[chars[f]]]];
+      parseOri();
+      twistBySym[t * 8 + s] = twistOf(coArr);
+    }
+  }
+  const flipBySym = new Uint16Array(FLIP_N * 8);
+  for (let f0 = 0; f0 < FLIP_N; f0++) {
+    const rep = solvedCube();
+    decodeFlip(f0, rep.eo);
+    const str = toFacelets(rep);
+    for (let f = 0; f < 54; f++) chars[f] = str[f];
+    for (let s = 0; s < 8; s++) {
+      const perm = perms[s];
+      const cmap = cmaps[s];
+      for (let f = 0; f < 54; f++) out[perm[f]] = FACE_LETTERS[cmap[LETTER_IDX[chars[f]]]];
+      parseOri();
+      flipBySym[f0 * 8 + s] = flipOf(eoArr);
+    }
+  }
+
+  // Twist symmetry classes: the representative is the smallest twist in
+  // the orbit; symToRep[t] is the first symmetry reaching it.
+  const twistSymToRep = new Uint8Array(TWIST_N);
+  const repOf = new Uint16Array(TWIST_N);
+  // The identity symmetry in the enumeration order above (swap=0,
+  // sx=sy=sz=+1). Representatives must canonicalize through it, so that
+  // a class state (rep, flip) in the BFS below is its own canonical
+  // form; picking any other symmetry that also fixes the rep would
+  // silently shift the flip frame and corrupt the table.
+  const IDENTITY_SYM = 7;
+  for (let t = 0; t < TWIST_N; t++) {
+    let best = TWIST_N;
+    let bestS = 0;
+    for (let s = 0; s < 8; s++) {
+      const v = twistBySym[t * 8 + s];
+      if (v < best) { best = v; bestS = s; }
+    }
+    repOf[t] = best;
+    twistSymToRep[t] = best === t ? IDENTITY_SYM : bestS;
+  }
+  const classOfRep = new Int16Array(TWIST_N).fill(-1);
+  const reps: number[] = [];
+  for (let t = 0; t < TWIST_N; t++) {
+    if (classOfRep[repOf[t]] === -1) {
+      classOfRep[repOf[t]] = reps.length;
+      reps.push(repOf[t]);
+    }
+  }
+  const twistClassOf = new Uint16Array(TWIST_N);
+  for (let t = 0; t < TWIST_N; t++) twistClassOf[t] = classOfRep[repOf[t]];
+
+  return {
+    twistBySym, flipBySym, twistClassOf,
+    twistRepOfClass: new Uint16Array(reps),
+    twistSymToRep, classCount: reps.length,
+  };
+}
+
+// Exact twist x flip BFS distances, stored only for the representative
+// twist of each symmetry class. The lookup identity
+//   dist(twist, flip) = dist(rep, flipBySym[flip][symToRep[twist]])
+// is exact because the pair distance is invariant under the symmetry
+// action (the representative pair is the image of the queried pair
+// under one fixed symmetry). A quotient-graph BFS would NOT be exact
+// here: when a twist value has a nontrivial stabilizer, the canonical
+// form of a pair is not invariant across its orbit, so quotient edges
+// are ill-defined. Storing representative rows of the plain BFS avoids
+// the issue entirely and keeps the table at 324 x 2048 entries.
+function buildTwistFlipPrune(
+  sym: SymTables, plain: Uint8Array,
+): Uint8Array {
+  const out = new Uint8Array(sym.classCount * FLIP_N);
+  for (let ci = 0; ci < sym.classCount; ci++) {
+    const rep = sym.twistRepOfClass[ci];
+    out.set(plain.subarray(rep * FLIP_N, (rep + 1) * FLIP_N), ci * FLIP_N);
+  }
+  return out;
+}
+
+// ---------- phase-2 meet-in-the-middle hash ----------
+
+function buildMeet(
+  cpMove: Uint16Array, epMove: Uint16Array, spMove: Uint16Array,
+): { keys: Float64Array; vals: Uint32Array; mask: number } {
+  const size = 1 << 19;
+  const mask = size - 1;
+  const keys = new Float64Array(size).fill(-1);
+  const vals = new Uint32Array(size);
+  const insert = (key: number, pack: number): void => {
+    let h = (Math.imul(key % 4294967296, 2654435761) ^
+      Math.imul(((key / 4294967296) | 0) + 1, 2246822519)) & mask;
+    for (;;) {
+      const k = keys[h];
+      if (k === -1) { keys[h] = key; vals[h] = pack; return; }
+      if (k === key) return; // first (shortest) sequence wins
+      h = (h + 1) & mask;
+    }
+  };
+  const dfs = (
     depthLeft: number, cp: number, ep: number, sp: number,
     prevFace: number, prevPrevFace: number, pack: number, place: number,
   ): void => {
-    const key = meetKey(cp, ep, sp);
-    if (!phase2Meet.has(key)) phase2Meet.set(key, pack);
+    insert(meetKey(cp, ep, sp), pack);
     if (depthLeft === 0) return;
     for (let k = 0; k < 10; k++) {
       const m = PHASE2_MOVES[k];
@@ -296,18 +598,42 @@ export function buildTables(): Tables {
       if (face === prevFace) continue;
       if (prevFace >= 0 && face === prevPrevFace && Math.abs(face - prevFace) === 3) continue;
       if (prevFace >= 0 && face - prevFace === -3) continue;
-      meetDfs(
+      dfs(
         depthLeft - 1,
         cpMove[cp * 10 + k], epMove[ep * 10 + k], spMove[sp * 10 + k],
         face, prevFace, pack + (k + 1) * place, place * 11,
       );
     }
   };
-  for (let d = 0; d <= MEET_DEPTH; d++) meetDfs(d, 0, 0, 0, -1, -1, 0, 1);
+  for (let d = 0; d <= MEET_DEPTH; d++) dfs(d, 0, 0, 0, -1, -1, 0, 1);
+  return { keys, vals, mask };
+}
+
+// ---------- assembly ----------
+
+export function buildTables(): Tables {
+  const moves = buildMoveCubes();
+  const { twistMove, flipMove, sliceMove, cpMove, epMove, spMove } = buildMoveTables(moves);
+
+  const pruneTwistSlice = bfsPair(TWIST_N, SLICE_N, twistMove, sliceMove, 18, 0, SLICE_GOAL);
+  const pruneFlipSlice = bfsPair(FLIP_N, SLICE_N, flipMove, sliceMove, 18, 0, SLICE_GOAL);
+  const pruneCpSp = bfsPair(PERM_N, SLICE_PERM_N, cpMove, spMove, 10, 0, 0);
+  const pruneEpSp = bfsPair(PERM_N, SLICE_PERM_N, epMove, spMove, 10, 0, 0);
+
+  const sym = buildSymTables();
+  const plainTwistFlip = bfsPair(TWIST_N, FLIP_N, twistMove, flipMove, 18, 0, 0);
+  const pruneTwistFlip = buildTwistFlipPrune(sym, plainTwistFlip);
+
+  const meet = buildMeet(cpMove, epMove, spMove);
 
   return {
     twistMove, flipMove, sliceMove, cpMove, epMove, spMove,
     pruneTwistSlice, pruneFlipSlice, pruneCpSp, pruneEpSp,
-    phase2Meet,
+    pruneTwistFlip,
+    twistClassOf: sym.twistClassOf,
+    twistSymToRep: sym.twistSymToRep,
+    twistBySym: sym.twistBySym,
+    flipBySym: sym.flipBySym,
+    meetKeys: meet.keys, meetVals: meet.vals, meetMask: meet.mask,
   };
 }

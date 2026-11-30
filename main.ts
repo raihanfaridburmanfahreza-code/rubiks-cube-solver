@@ -4,8 +4,9 @@
 // the sandbox paths /input and /output.
 //
 // Solving runs in two passes over the instances (in sorted id order):
-// the main sweeps first, then a finisher pass that spends a capped
-// node allowance on the cubes that stayed long (see solver.ts).
+// the main interleaved pass first, then a round-robin finisher pass
+// that spends a capped node budget on the cubes that stayed long (see
+// solver.ts).
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,18 +15,20 @@ import type { Cubie } from './cube.ts';
 import { buildTables } from './tables.ts';
 import { Solver } from './solver.ts';
 
+// Total phase-1 node budget for the round-robin finisher across all
+// instances (deterministic, like every other budget in the entry).
+const FINISHER_TOTAL_NODES = 8_000_000;
+
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const solver = new Solver(buildTables());
 const ids = readdirSync(inputDir).sort();
-const cubes = new Map<string, Cubie>();
-const answers = new Map<string, number[]>();
+const items: { cube: Cubie; moves: number[] }[] = [];
 
 for (const id of ids) {
   const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
   const cube = fromFacelets(facelets);
-  cubes.set(id, cube);
   let moves: number[] = [];
   try {
     moves = solver.solve(cube);
@@ -34,23 +37,18 @@ for (const id of ids) {
     // instead of failing the whole run.
     moves = [];
   }
-  answers.set(id, moves);
+  items.push({ cube, moves });
 }
 
-for (const id of ids) {
-  const current = answers.get(id)!;
-  if (current.length === 0) continue;
-  try {
-    const better = solver.improve(cubes.get(id)!, current.length);
-    if (better !== null) answers.set(id, better);
-  } catch {
-    // Keep the first-pass answer.
-  }
+try {
+  solver.polish(items, FINISHER_TOTAL_NODES);
+} catch {
+  // Keep the first-pass answers.
 }
 
-for (const id of ids) {
-  const moves = answers.get(id)!;
+for (let i = 0; i < ids.length; i++) {
+  const moves = items[i].moves;
   const text = moves.length > 0 ? moves.map(moveToken).join(' ') + '\n' : '\n';
-  mkdirSync(join(outputDir, id), { recursive: true });
-  writeFileSync(join(outputDir, id, 'solution.txt'), text);
+  mkdirSync(join(outputDir, ids[i]), { recursive: true });
+  writeFileSync(join(outputDir, ids[i], 'solution.txt'), text);
 }
