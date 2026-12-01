@@ -147,6 +147,12 @@ export function meetKey(cp: number, ep: number, sp: number): number {
 }
 
 export interface Tables {
+  // Raw cubie permutations of the 18 moves (moveCpPerm[m * 8 + i] =
+  // cp of move cube m at position i): lets the solver compose a
+  // phase-1 prefix into phase-2 coordinates with bare permutation
+  // composition instead of full cubie multiplies.
+  moveCpPerm: Int32Array;
+  moveEpPerm: Int32Array;
   twistMove: Uint16Array;
   flipMove: Uint16Array;
   sliceMove: Uint16Array;
@@ -170,10 +176,14 @@ export interface Tables {
   epSymToRep: Uint8Array;
   ccombSymN: number;
   // Truncated 3-coordinate phase-1 pruning (FlipSliceSym x Twist):
-  // prun3 holds min(exact phase-1 distance, prun3Cap) in 4-bit nibbles
-  // over (flipSliceSymClass * 2187 + conjugated twist). rawFsToSym
+  // prun3 holds the truncated distance in 2-bit codes over
+  // (flipSliceSymClass * 2187 + conjugated twist): 3 = dist >= cap,
+  // 2 = cap-1, 1 = cap-2, 0 = dist <= cap-3. States with dist <= cap-4
+  // are stored exactly in prun3Le4 (flat open-addressing hash,
+  // (idx << 3) | dist, empty = -1). Read via prun3Get(). rawFsToSym
   // packs (classId << 4) | symToRep for the raw (flip, slice) index.
   prun3: Uint8Array;
+  prun3Le4: Int32Array;
   rawFsToSym: Int32Array;
   twistConj: Uint16Array;
   prun3Cap: number;
@@ -203,6 +213,27 @@ export function meetLookup(t: Tables, key: number): number {
     if (k === -1) return -1;
     if (k === key) return t.meetVals[h];
     h = (h + 1) & t.meetMask;
+  }
+}
+
+// Exact truncated prun3 distance for a reduced index: the 2-bit code
+// gives cap / cap-1 / cap-2 directly; code 0 means dist <= cap-3,
+// resolved exactly through the <= cap-4 hash (a miss there means the
+// distance is exactly cap-3). The returned value equals
+// min(exact distance, prun3Cap), identical to the old nibble table.
+export function prun3Get(t: Tables, idx: number): number {
+  const v = (t.prun3[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
+  if (v === 3) return t.prun3Cap;
+  if (v === 2) return t.prun3Cap - 1;
+  if (v === 1) return t.prun3Cap - 2;
+  const le = t.prun3Le4;
+  const mask = le.length - 1;
+  let slot = Math.imul(idx, 2654435761) & mask;
+  for (;;) {
+    const e = le[slot];
+    if (e === -1) return t.prun3Cap - 3;
+    if ((e >>> 3) === idx) return e & 7;
+    slot = (slot + 1) & mask;
   }
 }
 
@@ -296,7 +327,13 @@ function buildMoveTables(moves: Cubie[]) {
       spMove[s * 10 + k] = permOf(seq4, 4);
     }
   }
-  return { twistMove, flipMove, sliceMove, cpMove, epMove, spMove };
+  const moveCpPerm = new Int32Array(18 * 8);
+  const moveEpPerm = new Int32Array(18 * 12);
+  for (let m = 0; m < 18; m++) {
+    for (let i = 0; i < 8; i++) moveCpPerm[m * 8 + i] = moves[m].cp[i];
+    for (let i = 0; i < 12; i++) moveEpPerm[m * 12 + i] = moves[m].ep[i];
+  }
+  return { twistMove, flipMove, sliceMove, cpMove, epMove, spMove, moveCpPerm, moveEpPerm };
 }
 
 // flipOf of the orientation array obtained by decoding f, read at one
@@ -320,6 +357,10 @@ function sliceOfArr(ep: ArrayLike<number>): number {
 
 // Exact BFS distances over the product of two coordinates. aMove/bMove
 // are flat move tables with `stride` entries per coordinate value.
+// (A same-face parent skip was tried in the V8 sprint: skipping the 3
+// moves sharing the reaching move's face is distance-preserving, but
+// the queue packing arithmetic it needs cost more than the ~17% of
+// edges saved — median buildTables rose ~200 ms. Reverted.)
 function bfsPair(
   sizeA: number, sizeB: number,
   aMove: Uint16Array, bMove: Uint16Array, stride: number,
@@ -327,6 +368,10 @@ function bfsPair(
 ): Uint8Array {
   const size = sizeA * sizeB;
   const dist = new Uint8Array(size).fill(255);
+  // Pre-scaled A transitions: next = aMoveB[a][m] + bMove[b][m] saves
+  // one multiply per BFS edge (the TwistFlip BFS alone has ~80M).
+  const aMoveB = new Int32Array(sizeA * stride);
+  for (let i = 0; i < sizeA * stride; i++) aMoveB[i] = aMove[i] * sizeB;
   const queue = new Int32Array(size);
   let head = 0;
   let tail = 0;
@@ -341,7 +386,7 @@ function bfsPair(
     const aBase = a * stride;
     const bBase = b * stride;
     for (let m = 0; m < stride; m++) {
-      const next = aMove[aBase + m] * sizeB + bMove[bBase + m];
+      const next = aMoveB[aBase + m] + bMove[bBase + m];
       if (dist[next] === 255) {
         dist[next] = d;
         queue[tail++] = next;
@@ -828,6 +873,8 @@ function buildCCombPrune(epMove: Uint16Array): {
   // exact for every member: for any state, with s = epSymToRep[ep],
   //   distComb(ccomb(cp), ep) = distComb(ccombBySym-frame(cp, s), rep).
   const distFull = new Uint8Array(70 * PERM_N).fill(255);
+  const ccombMoveB = new Int32Array(70 * 10);
+  for (let i = 0; i < 70 * 10; i++) ccombMoveB[i] = ccombMove[i] * PERM_N;
   const queue = new Int32Array(70 * PERM_N);
   let qh = 0, qt = 0;
   const startCc = ccombOfCp[0];
@@ -841,7 +888,7 @@ function buildCCombPrune(epMove: Uint16Array): {
     const ccRow = cc * 10;
     const epRow = ep * 10;
     for (let k = 0; k < 10; k++) {
-      const nxt = ccombMove[ccRow + k] * PERM_N + epMove[epRow + k];
+      const nxt = ccombMoveB[ccRow + k] + epMove[epRow + k];
       if (distFull[nxt] === 255) {
         distFull[nxt] = nd;
         queue[qt++] = nxt;
@@ -1006,6 +1053,8 @@ function symApplyCubie(srcC: Cubie, sym: UdSymmetry, out: Cubie): void {
 
 interface Prun3Build {
   prun3: Uint8Array;
+  prun3Le4: Int32Array;
+  le4Count: number;
   rawFsToSym: Int32Array;
   twistConj: Uint16Array;
   fsSymMove: Int32Array;
@@ -1050,6 +1099,32 @@ function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Ui
     return conjOut;
   };
   void symCubes;
+
+  // Edge-only conjugation: the (flip, slice) pair action of C_s
+  // depends only on the edge components of the representative (cubie
+  // multiplication keeps edges independent of corners), so the orbit
+  // scan below conjugates (eo, ep) arrays directly — the exact edge
+  // halves of symApplyCubie and multiplyInto, without the corner
+  // work. Results land in imgEo/imgEp.
+  const tmpEp = new Uint8Array(12);
+  const tmpEo = new Uint8Array(12);
+  const imgEp = new Uint8Array(12);
+  const imgEo = new Uint8Array(12);
+  const conjPair = (srcEo: Uint8Array, srcEp: Uint8Array, s: number): void => {
+    const sym = syms[s];
+    const eMap = sym.edgeMap, eSlot = sym.edgeSlotImg;
+    for (let p = 0; p < 12; p++) {
+      const img = eMap[p];
+      tmpEp[img] = srcEp[p];
+      tmpEo[img] = eSlot[p * 2 + srcEo[p]];
+    }
+    const rEp = symInv[s].ep, rEo = symInv[s].eo;
+    for (let i = 0; i < 12; i++) {
+      const from = tmpEp[i];
+      imgEp[i] = rEp[from];
+      imgEo[i] = (rEo[from] + tmpEo[i]) & 1;
+    }
+  };
 
   const twistConj = new Uint16Array(TWIST_N * NS);
   for (let tw = 0; tw < TWIST_N; tw++) {
@@ -1107,24 +1182,25 @@ function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Ui
         }
       }
     }
-    const rep = solvedCube();
+    const repEo = new Uint8Array(12);
+    const repEp = new Uint8Array(12);
+    const inSlicePos = new Array<boolean>(12).fill(false);
     const imgPair = new Int32Array(NS);
     for (let raw = 0; raw < FS_N; raw++) {
       if (rawFsToSym[raw] !== -1) continue;
       const f = (raw / SLICE_N) | 0;
       const sl = raw - f * SLICE_N;
-      decodeFlip(f, rep.eo);
+      decodeFlip(f, repEo);
       decodeSlice(sl, posArr);
-      const epInit = new Int16Array(12).fill(-1);
-      posArr.forEach((pos, k) => { epInit[pos] = 8 + k; });
+      for (let i = 0; i < 12; i++) inSlicePos[i] = false;
+      posArr.forEach((pos, k) => { repEp[pos] = 8 + k; inSlicePos[pos] = true; });
       let rest = 0;
-      for (let i = 0; i < 12; i++) if (epInit[i] === -1) { epInit[i] = rest; rest++; }
-      rep.ep.set(epInit);
+      for (let i = 0; i < 12; i++) if (!inSlicePos[i]) { repEp[i] = rest; rest++; }
       let best = Infinity;
       let bestS = 0;
       for (let s = 0; s < NS; s++) {
-        const img = conj(rep, s);
-        const cand = flipOf(img.eo) * SLICE_N + sliceOf(img.ep);
+        conjPair(repEo, repEp, s);
+        const cand = flipOf(imgEo) * SLICE_N + sliceOf(imgEp);
         imgPair[s] = cand;
         if (cand < best) { best = cand; bestS = s; }
       }
@@ -1167,25 +1243,37 @@ function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Ui
   }
 
   // Truncated BFS: exact distances up to hCap - 1; everything else
-  // keeps the fill value hCap (an admissible lower bound there).
+  // keeps code 3 (dist >= hCap, an admissible lower bound there).
+  // Storage is 2-bit per state (consultant V8 compression): code
+  // 3 = dist >= hCap, 2 = hCap-1, 1 = hCap-2, 0 = dist <= hCap-3.
+  // States reached at dist <= hCap-4 are additionally recorded in a
+  // flat list and hashed exactly afterwards (prun3Le4), so prun3Get
+  // reproduces min(exact distance, hCap) bit-for-bit vs the old
+  // nibble table.
   const N = classCount * TWIST_N;
-  const prun3 = new Uint8Array((N + 1) >>> 1);
-  prun3.fill(hCap === 8 ? 0x88 : 0x99);
-  const getNib = (idx: number): number => (prun3[idx >>> 1] >>> ((idx & 1) << 2)) & 15;
-  const setNib = (idx: number, d: number): void => {
-    const b = idx >>> 1;
-    if (idx & 1) prun3[b] = (prun3[b] & 0x0f) | (d << 4);
-    else prun3[b] = (prun3[b] & 0xf0) | d;
+  const prun3 = new Uint8Array((N + 3) >>> 2);
+  prun3.fill(0xff);
+  const get2 = (idx: number): number => (prun3[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
+  const set2 = (idx: number, code: number): void => {
+    const b = idx >>> 2;
+    const sh = (idx & 3) << 1;
+    prun3[b] = (prun3[b] & ~(3 << sh)) | (code << sh);
   };
+  const codeFor = (d: number): number => (d <= hCap - 3 ? 0 : d - (hCap - 3));
+  const leList: number[] = [];
   const startClass = rawFsToSym[SLICE_GOAL] >>> 4; // flip = 0 at the goal
   let qCurr = new Int32Array(8_000_000);
   let qNext = new Int32Array(8_000_000);
   let qn = 0;
   const startIdx = startClass * TWIST_N;
-  setNib(startIdx, 0);
+  set2(startIdx, codeFor(0));
+  leList.push((startIdx << 3) | 0);
   qCurr[qn++] = startIdx;
   for (let d = 0; d <= hCap - 2; d++) {
     const last = d === hCap - 2;
+    const nd = d + 1;
+    const code = codeFor(nd);
+    const record = nd <= hCap - 4;
     let qnNext = 0;
     for (let i = 0; i < qn; i++) {
       const cur = qCurr[i];
@@ -1198,16 +1286,18 @@ function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Ui
         const ncl = packed >>> 4;
         const ntw = twistConj[twistMove[twRow + m] * NS + (packed & 15)];
         const nidx = ncl * TWIST_N + ntw;
-        if (getNib(nidx) === hCap) {
-          setNib(nidx, d + 1);
+        if (get2(nidx) === 3) {
+          set2(nidx, code);
+          if (record) leList.push((nidx << 3) | nd);
           if (!last) qNext[qnNext++] = nidx;
           const ss = fsSelfSym[ncl];
           if (ss !== 1) {
             for (let s = 1; s < NS; s++) {
               if (ss & (1 << s)) {
                 const sidx = ncl * TWIST_N + twistConj[ntw * NS + s];
-                if (getNib(sidx) === hCap) {
-                  setNib(sidx, d + 1);
+                if (get2(sidx) === 3) {
+                  set2(sidx, code);
+                  if (record) leList.push((sidx << 3) | nd);
                   if (!last) qNext[qnNext++] = sidx;
                 }
               }
@@ -1220,14 +1310,25 @@ function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Ui
     qn = qnNext;
     if (qn === 0) break;
   }
-  return { prun3, rawFsToSym, twistConj, fsSymMove, fsSelfSym, classCount, buildMs: Date.now() - t0 };
+  // Exact <= hCap-4 hash: open addressing, sized 16384 while the load
+  // stays <= 75% (doubled only if the measured count ever demands it).
+  let leSize = 16384;
+  while (leList.length * 4 > leSize * 3) leSize *= 2;
+  const prun3Le4 = new Int32Array(leSize).fill(-1);
+  const leMask = leSize - 1;
+  for (const e of leList) {
+    let slot = Math.imul(e >>> 3, 2654435761) & leMask;
+    while (prun3Le4[slot] !== -1) slot = (slot + 1) & leMask;
+    prun3Le4[slot] = e;
+  }
+  return { prun3, prun3Le4, le4Count: leList.length, rawFsToSym, twistConj, fsSymMove, fsSelfSym, classCount, buildMs: Date.now() - t0 };
 }
 
 // ---------- assembly ----------
 
 export function buildTables(prun3Cap = 8): Tables {
   const moves = buildMoveCubes();
-  const { twistMove, flipMove, sliceMove, cpMove, epMove, spMove } = buildMoveTables(moves);
+  const { twistMove, flipMove, sliceMove, cpMove, epMove, spMove, moveCpPerm, moveEpPerm } = buildMoveTables(moves);
 
   const pruneTwistSlice = bfsPair(TWIST_N, SLICE_N, twistMove, sliceMove, 18, 0, SLICE_GOAL);
   const pruneFlipSlice = bfsPair(FLIP_N, SLICE_N, flipMove, sliceMove, 18, 0, SLICE_GOAL);
@@ -1243,6 +1344,7 @@ export function buildTables(prun3Cap = 8): Tables {
   const meet = buildMeet(cpMove, epMove, spMove);
 
   return {
+    moveCpPerm, moveEpPerm,
     twistMove, flipMove, sliceMove, cpMove, epMove, spMove,
     pruneTwistSlice, pruneFlipSlice, pruneCpSp, pruneEpSp,
     pruneEpCComb: ccomb.pruneEpCComb, ccombOfCp: ccomb.ccombOfCp,
@@ -1250,6 +1352,7 @@ export function buildTables(prun3Cap = 8): Tables {
     epClassOfEp: ccomb.epClassOfEp, epSymToRep: ccomb.epSymToRep,
     ccombSymN: 8,
     prun3: p3.prun3,
+    prun3Le4: p3.prun3Le4,
     rawFsToSym: p3.rawFsToSym,
     twistConj: p3.twistConj,
     prun3Cap,

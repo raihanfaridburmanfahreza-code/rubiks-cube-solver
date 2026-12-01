@@ -17,7 +17,7 @@ import { Solver } from './solver.ts';
 
 // Total phase-1 node budget for the round-robin finisher across all
 // instances (deterministic, like every other budget in the entry).
-const FINISHER_TOTAL_NODES = 2_500_000;
+const FINISHER_TOTAL_NODES = 12_000_000;
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
