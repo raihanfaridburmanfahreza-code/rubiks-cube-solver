@@ -22,6 +22,8 @@ const MAIN_BUDGET2 = 1_500_000;
 const MAIN_LEAF_BUDGET2 = 12_000;
 const FINISHER_DEPTH = 13;
 const STAGE1_T17_CAP = 4_000_000;
+const STAGE3_T17_CAP = 6_000_000;
+const STAGE3_SW17_CAP = 3_000_000;
 const D14_DEPTH = 14;
 const D14_CAP_T20 = 6_000_000;
 const D14_CAP_T19 = 5_500_000;
@@ -509,7 +511,6 @@ p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
 }
 if (p.best.length <= POLISH_TARGET) p.done = true;
 };
-// Strict 4-tier priority: >=20 (0) > 19 (1) > 18 (2) > 17 (3) > <=16 (4)
 const tierOf = (len: number): number => (len >= 20 ? 0 : len === 19 ? 1 : len === 18 ? 2 : len === 17 ? 3 : 4);
 let spent = 0;
 const runStage1 = (maxTier: number, capLimit: number): void => {
@@ -539,13 +540,10 @@ if (spent >= capLimit) break;
 if (!progressed) break;
 }
 };
-// Stage 1A: Full d1 <= 13 sweep on Tier 0 (>=20), Tier 1 (19), and Tier 2 (18)
 runStage1(2, totalNodes);
-// Stage 1B: Quick capped d1 <= 13 pass on Tier 3 (17) to grab fast 17->15/16 drops without starving d1=14
 if (spent < totalNodes) {
 runStage1(3, Math.min(totalNodes, spent + STAGE1_T17_CAP));
 }
-// Stage 1C + Stage 2 + Stage 3: E3a G1-Sandwich (d1<=12) -> WASM d1=14 -> Tier19 Sandwich d1=13 -> Leftover Tier17
 if (spent < totalNodes) {
 const d14TriedGoal = states.map(() => new Uint8Array(6).fill(99));
 const applyDirect = (p: PState, fi: number, found: number[]): void => {
@@ -558,20 +556,20 @@ p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
 if (p.best.length <= POLISH_TARGET) p.done = true;
 }
 };
-const runSandwichTier = (targetTier: number, minD1: number, maxD1: number, perServeCap: number): void => {
+const runSandwichTier = (targetTier: number, minD1: number, maxD1: number, perServeCap: number, limit = totalNodes): void => {
 for (let d1 = minD1; d1 <= maxD1; d1++) {
 for (const fi of FRAME_ORDER) {
 for (let si = 0; si < states.length; si++) {
-if (spent >= totalNodes) return;
+if (spent >= limit) return;
 const p = states[si];
 if (p.done || p.best.length <= POLISH_TARGET) continue;
 if (tierOf(p.best.length) !== targetTier) continue;
 const fc = FRAMES[fi].fwd(p.cube);
 for (let pi = 0; pi < NON_G1_MOVES.length; pi++) {
-if (spent >= totalNodes) return;
+if (spent >= limit) return;
 if (p.done || tierOf(p.best.length) !== targetTier) break;
 const goal = p.best.length;
-const cap = Math.min(perServeCap, totalNodes - spent);
+const cap = Math.min(perServeCap, limit - spent);
 if (cap <= 0) return;
 const fcPrime = multiply(NON_G1_CUBES[pi], fc);
 const used = this.recServe(fcPrime, d1, goal - 1, cap);
@@ -596,7 +594,6 @@ if (p.done || p.best.length <= POLISH_TARGET) continue;
 if (tierOf(p.best.length) !== targetTier) continue;
 const goal = p.best.length;
 if (d14TriedGoal[si][fi] <= goal) continue;
-// Dynamic fair-share: prevent earlier frames/cubes from starving later frames (fi=4,5,0)
 let remSlots = 0;
 for (let fj = fiIdx; fj < FRAME_ORDER.length; fj++) {
 const f2 = FRAME_ORDER[fj];
@@ -625,19 +622,16 @@ applyDirect(p, fi, found);
 }
 }
 };
-// Strict worst-tier priority: complete Tier 0 (>=20) & Tier 1 (19) before spending on Tier 2 (18)
 runSandwichTier(0, 10, 12, SW_SERVE_CAP);
 runD14Tier(0, D14_CAP_T20);
 if (spent < totalNodes) runSandwichTier(0, 13, 13, SW_SERVE_CAP);
 runSandwichTier(1, 10, 12, SW_SERVE_CAP);
 runD14Tier(1, D14_CAP_T19);
 if (spent < totalNodes) runSandwichTier(1, 13, 13, SW_SERVE_CAP);
-// Tier 2 (18): cheap G1-Sandwich (d1<=12) first, then dynamic fair-share d1=14 across all 6 frames
 runSandwichTier(2, 10, 12, SW_SERVE_CAP);
 runD14Tier(2, D14_CAP_T18);
-// Stage 3: Leftover budget finishes remaining d1 <= 13 and G1-Sandwich (d1<=12) on Tier 3 (17)
-if (spent < totalNodes) runStage1(3, totalNodes);
-if (spent < totalNodes) runSandwichTier(3, 10, 12, 300_000);
+if (spent < totalNodes) runStage1(3, Math.min(totalNodes, spent + STAGE3_T17_CAP));
+if (spent < totalNodes) runSandwichTier(3, 10, 12, 300_000, Math.min(totalNodes, spent + STAGE3_SW17_CAP));
 }
 return spent;
 }
