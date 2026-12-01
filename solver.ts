@@ -21,6 +21,10 @@ const TIER17_NODE_CAP = 1_000_000;
 const MAIN_BUDGET2 = 1_500_000;
 const MAIN_LEAF_BUDGET2 = 12_000;
 const FINISHER_DEPTH = 13;
+const STAGE1_NODE_CAP = 25_000_000;
+const D14_DEPTH = 14;
+const D14_FRAME_CAP_T19 = 3_500_000;
+const D14_FRAME_CAP_T18 = 2_000_000;
 const REC_ORDER_PLY = 2;
 const FINISHER_QUANTUM = 1_000_000;
 const FINISHER_PHASE2_NODES = 2_000_000;
@@ -502,18 +506,20 @@ p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
 if (p.best.length <= POLISH_TARGET) p.done = true;
 };
 const tierOf = (len: number): number => (len >= 19 ? 0 : len === 18 ? 1 : len === 17 ? 2 : 3);
+const stage1Limit = Math.min(totalNodes, STAGE1_NODE_CAP);
 let spent = 0;
-while (spent < totalNodes) {
+// Stage 1: Exact V11 safety net (d1 <= 13 across tiers 0..2, up to 25M nodes)
+while (spent < stage1Limit) {
 let progressed = false;
 for (let tier = 0; tier <= 3; tier++) {
 for (const fi of FRAME_ORDER) {
 for (const p of states) {
-if (spent >= totalNodes) break;
+if (spent >= stage1Limit) break;
 if (p.done || p.best.length <= POLISH_TARGET) continue;
 if (tierOf(p.best.length) !== tier) continue;
 const search = getSearch(p, fi);
 if (search.exhausted) continue;
-search.serveCap = totalNodes - spent;
+search.serveCap = stage1Limit - spent;
 const used = search.run(FINISHER_QUANTUM);
 if (used <= 0) continue;
 spent += used;
@@ -522,11 +528,49 @@ const key = `${p.idx}:${fi}`;
 this.polishServeNodes.set(key, (this.polishServeNodes.get(key) ?? 0) + used);
 applyFound(p, fi, search);
 }
-if (spent >= totalNodes) break;
+if (spent >= stage1Limit) break;
 }
-if (spent >= totalNodes) break;
+if (spent >= stage1Limit) break;
 }
 if (!progressed) break;
+}
+// Stage 2 (Exp B1): Surplus WASM d1=14 across all 6 frames, Tier >=19 first, then Tier 18
+if (spent < totalNodes) {
+const d14Tried = states.map(() => new Uint8Array(6));
+const applyDirect = (p: PState, fi: number, found: number[]): void => {
+const mapped = simplifyMoves(FRAMES[fi].back(found));
+if (mapped.length < p.best.length &&
+isSolved(applyMoves(cloneCube(p.cube), mapped))) {
+p.best = mapped;
+items[p.idx].moves = mapped;
+p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
+}
+if (p.best.length <= POLISH_TARGET) p.done = true;
+};
+for (let tier = 0; tier <= 1 && spent < totalNodes; tier++) {
+const frameCap = tier === 0 ? D14_FRAME_CAP_T19 : D14_FRAME_CAP_T18;
+for (const fi of FRAME_ORDER) {
+for (let si = 0; si < states.length; si++) {
+if (spent >= totalNodes) break;
+const p = states[si];
+if (p.done || p.best.length <= POLISH_TARGET) continue;
+if (tierOf(p.best.length) !== tier) continue;
+if (d14Tried[si][fi]) continue;
+d14Tried[si][fi] = 1;
+const cap = Math.min(frameCap, totalNodes - spent);
+if (cap <= 0) break;
+const fc = FRAMES[fi].fwd(p.cube);
+const used = this.recServe(fc, D14_DEPTH, p.best.length, cap);
+spent += used;
+if (this.recFound !== null) {
+const found = this.recFound;
+this.recFound = null;
+applyDirect(p, fi, found);
+}
+}
+if (spent >= totalNodes) break;
+}
+}
 }
 return spent;
 }
