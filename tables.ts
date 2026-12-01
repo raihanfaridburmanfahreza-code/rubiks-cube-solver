@@ -85,6 +85,11 @@ export function slicePermOf(ep: Uint8Array): number {
 const seq = [ep[8] - 8, ep[9] - 8, ep[10] - 8, ep[11] - 8];
 return permOf(seq, 4);
 }
+export function sliceSeqOf(ep: Uint8Array): number {
+const seq: number[] = [];
+for (let i = 0; i < 12; i++) if (ep[i] >= 8) seq.push(ep[i] - 8);
+return permOf(seq, 4);
+}
 export const TWIST_N = 2187;
 export const FLIP_N = 2048;
 export const SLICE_N = 495;
@@ -104,6 +109,8 @@ sliceMove: Uint16Array;
 cpMove: Uint16Array;
 epMove: Uint16Array;
 spMove: Uint16Array;
+cpMoveAll: Uint16Array;
+ssMoveAll: Uint16Array;
 pruneTwistSlice: Uint8Array;
 pruneFlipSlice: Uint8Array;
 pruneCpSp: Uint8Array;
@@ -1031,6 +1038,72 @@ prun3Le4[slot] = e;
 }
 return { prun3, prun3Le4, le4Count: leList.length, rawFsToSym, twistConj, fsSymMove, fsSelfSym, classCount, buildMs: Date.now() - t0 };
 }
+export function buildCpSsMoves(moveCpPerm: Int32Array, moveEpPerm: Int32Array): {
+cpMoveAll: Uint16Array; ssMoveAll: Uint16Array;
+} {
+const cpPerms = new Uint8Array(PERM_N * 8);
+const tmp: number[] = new Array(8);
+for (let cp = 0; cp < PERM_N; cp++) {
+decodePerm(cp, 8, tmp);
+for (let i = 0; i < 8; i++) cpPerms[cp * 8 + i] = tmp[i];
+}
+const cpMoveAll = new Uint16Array(PERM_N * 18);
+const comp: number[] = new Array(8);
+for (let cp = 0; cp < PERM_N; cp++) {
+const base = cp * 8;
+for (let m = 0; m < 18; m++) {
+const mb = m * 8;
+for (let i = 0; i < 8; i++) comp[i] = cpPerms[base + moveCpPerm[mb + i]];
+cpMoveAll[cp * 18 + m] = permOf(comp, 8);
+}
+}
+const invEp = new Int32Array(18 * 12);
+for (let m = 0; m < 18; m++) {
+for (let np = 0; np < 12; np++) invEp[m * 12 + moveEpPerm[m * 12 + np]] = np;
+}
+const slicePos = new Uint8Array(SLICE_N * 4);
+for (let a = 0; a < 12; a++) {
+for (let b = a + 1; b < 12; b++) {
+for (let c = b + 1; c < 12; c++) {
+for (let d = c + 1; d < 12; d++) {
+const s = choose(a, 1) + choose(b, 2) + choose(c, 3) + choose(d, 4);
+slicePos[s * 4] = a; slicePos[s * 4 + 1] = b;
+slicePos[s * 4 + 2] = c; slicePos[s * 4 + 3] = d;
+}
+}
+}
+}
+const spSeqs: number[][] = [];
+for (let sp = 0; sp < SLICE_PERM_N; sp++) {
+const arr: number[] = new Array(4);
+decodePerm(sp, 4, arr);
+spSeqs.push(arr);
+}
+const ssMoveAll = new Uint16Array(SLICE_N * SLICE_PERM_N * 18);
+const q2: number[] = [0, 0, 0, 0];
+const e2: number[] = [0, 0, 0, 0];
+for (let slice = 0; slice < SLICE_N; slice++) {
+const qb = slice * 4;
+for (let sp = 0; sp < SLICE_PERM_N; sp++) {
+const seq = spSeqs[sp];
+for (let m = 0; m < 18; m++) {
+for (let k = 0; k < 4; k++) {
+q2[k] = invEp[m * 12 + slicePos[qb + k]];
+e2[k] = seq[k];
+}
+for (let i = 1; i < 4; i++) {
+const qv = q2[i], ev = e2[i];
+let j = i - 1;
+while (j >= 0 && q2[j] > qv) { q2[j + 1] = q2[j]; e2[j + 1] = e2[j]; j--; }
+q2[j + 1] = qv; e2[j + 1] = ev;
+}
+const nslice = choose(q2[0], 1) + choose(q2[1], 2) + choose(q2[2], 3) + choose(q2[3], 4);
+ssMoveAll[(slice * SLICE_PERM_N + sp) * 18 + m] = nslice * SLICE_PERM_N + permOf(e2, 4);
+}
+}
+}
+return { cpMoveAll, ssMoveAll };
+}
 export function buildTables(prun3Cap = 9): Tables {
 const moves = buildMoveCubes();
 const { twistMove, flipMove, sliceMove, cpMove, epMove, spMove, moveCpPerm, moveEpPerm } = buildMoveTables(moves);
@@ -1044,9 +1117,10 @@ const sym = buildSymTables();
 const plainTwistFlip = bfsPair(TWIST_N, FLIP_N, twistMove, flipMove, 18, 0, 0);
 const pruneTwistFlip = buildTwistFlipPrune(sym, plainTwistFlip);
 const meet = buildMeet(cpMove, epMove, spMove);
+const { cpMoveAll, ssMoveAll } = buildCpSsMoves(moveCpPerm, moveEpPerm);
 return {
 moveCpPerm, moveEpPerm,
-twistMove, flipMove, sliceMove, cpMove, epMove, spMove,
+twistMove, flipMove, sliceMove, cpMove, epMove, spMove, cpMoveAll, ssMoveAll,
 pruneTwistSlice, pruneFlipSlice, pruneCpSp, pruneEpSp,
 pruneEpCComb: ccomb.pruneEpCComb, ccombOfCp: ccomb.ccombOfCp,
 ccombTrans: ccomb.ccombTrans,

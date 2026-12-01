@@ -4,7 +4,7 @@ import { fromFacelets, moveToken } from './cube.ts';
 import type { Cubie } from './cube.ts';
 import { buildTables } from './tables.ts';
 import { Solver } from './solver.ts';
-const FINISHER_TOTAL_NODES = 20_000_000;
+const FINISHER_TOTAL_NODES = 25_000_000;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const solver = new Solver(buildTables());

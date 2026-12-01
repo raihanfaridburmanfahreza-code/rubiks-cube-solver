@@ -4,7 +4,7 @@ cloneCube, applyMoves, isSolved, simplifyMoves, invertMove,
 import type { Cubie } from './cube.ts';
 import {
 SLICE_N, FLIP_N, TWIST_N, SLICE_PERM_N, SLICE_GOAL, PHASE2_MOVES, MEET_DEPTH, meetKey, meetLookup, prun3Get,
-twistOf, flipOf, sliceOf, cornerPermOf, udEdgePermOf, slicePermOf,
+twistOf, flipOf, sliceOf, cornerPermOf, udEdgePermOf, slicePermOf, sliceSeqOf,
 } from './tables.ts';
 import type { Tables } from './tables.ts';
 import { FRAMES } from './frames.ts';
@@ -19,6 +19,7 @@ const TIER17_NODE_CAP = 1_000_000;
 const MAIN_BUDGET2 = 1_500_000;
 const MAIN_LEAF_BUDGET2 = 12_000;
 const FINISHER_DEPTH = 13;
+const REC_ORDER_PLY = 2;
 const FINISHER_QUANTUM = 1_000_000;
 const FINISHER_PHASE2_NODES = 2_000_000;
 const POLISH_FROM = 17;
@@ -472,6 +473,20 @@ p.searches[fi] = new RecSearch(this, fi, FRAMES[fi].fwd(p.cube), p.goalObj);
 }
 return p.searches[fi]!;
 };
+const applyFound = (p: PState, fi: number, search: RecSearch): void => {
+if (search.bestFound !== null) {
+const found = search.bestFound;
+search.bestFound = null;
+const mapped = simplifyMoves(FRAMES[fi].back(found));
+if (mapped.length < p.best.length &&
+isSolved(applyMoves(cloneCube(p.cube), mapped))) {
+p.best = mapped;
+items[p.idx].moves = mapped;
+p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
+}
+}
+if (p.best.length <= POLISH_TARGET) p.done = true;
+};
 let spent = 0;
 while (spent < totalNodes) {
 let progressed = false;
@@ -488,18 +503,7 @@ spent += used;
 progressed = true;
 const key = `${p.idx}:${fi}`;
 this.polishServeNodes.set(key, (this.polishServeNodes.get(key) ?? 0) + used);
-if (search.bestFound !== null) {
-const found = search.bestFound;
-search.bestFound = null;
-const mapped = simplifyMoves(FRAMES[fi].back(found));
-if (mapped.length < p.best.length &&
-isSolved(applyMoves(cloneCube(p.cube), mapped))) {
-p.best = mapped;
-items[p.idx].moves = mapped;
-p.goalObj.goal = Math.min(p.goalObj.goal, mapped.length);
-}
-}
-if (p.best.length <= POLISH_TARGET) p.done = true;
+applyFound(p, fi, search);
 }
 if (spent >= totalNodes) break;
 }
@@ -511,24 +515,54 @@ get searchTables(): Tables { return this.tables; }
 boundPublic(flip: number, twist: number, slice: number): number {
 return this.bound1(flip, twist, slice);
 }
-completeFromPath(cube: Cubie, path: Int8Array, len1: number, maxDepth2: number): number[] | null {
-return this.completeWithPath(cube, path, len1, maxDepth2, 'finisher');
-}
 recUsed = 0;
 recAborted = false;
 recFound: number[] | null = null;
 private recCap = 0;
 private recPath = new Int8Array(16);
+private recCpStack = new Int32Array(16);
+private recSsStack = new Int32Array(16);
 recServe(frameCube: Cubie, d1: number, goal: number, cap: number): number {
 this.recUsed = 0;
 this.recCap = cap;
 this.recAborted = false;
 this.recFound = null;
+this.recCpStack[0] = cornerPermOf(frameCube.cp);
+this.recSsStack[0] = sliceOf(frameCube.ep) * SLICE_PERM_N + sliceSeqOf(frameCube.ep);
 this.enumRec(
 d1, flipOf(frameCube.eo), twistOf(frameCube.co), sliceOf(frameCube.ep),
 -1, -1, 0, frameCube, goal,
 );
 return this.recUsed;
+}
+private completeLeafFast(frameCube: Cubie, at: number, maxDepth2: number): number[] | null {
+const t = this.tables;
+this.nodes2 = 0;
+this.aborted = false;
+this.budget2 = FINISHER_PHASE2_NODES;
+this.leafBudget2 = Number.MAX_SAFE_INTEGER;
+this.leafStart2 = 0;
+this.leafAbort = false;
+const cp = this.recCpStack[at];
+const sp = this.recSsStack[at] % SLICE_PERM_N;
+let out: number[] | null = null;
+if (t.pruneCpSp[cp * SLICE_PERM_N + sp] <= maxDepth2) {
+const sEp = this.stageEp, wEp = this.stageEpW;
+for (let i = 0; i < 12; i++) sEp[i] = frameCube.ep[i];
+for (let j = 0; j < at; j++) {
+const eb = this.recPath[j] * 12;
+for (let i = 0; i < 12; i++) wEp[i] = sEp[t.moveEpPerm[eb + i]];
+for (let i = 0; i < 12; i++) sEp[i] = wEp[i];
+}
+const ep = udEdgePermOf(sEp);
+if (t.pruneEpSp[ep * SLICE_PERM_N + sp] <= maxDepth2) {
+out = this.finishStage(at, maxDepth2, this.recPath, cp, ep, sp);
+}
+}
+this.statsNodes2 += this.nodes2;
+const wasAborted = this.aborted;
+this.aborted = false;
+return wasAborted ? null : out;
 }
 private enumRec(
 depth: number, flip: number, twist: number, slice: number,
@@ -542,7 +576,7 @@ return false;
 }
 if (depth === 0) {
 if (flip === 0 && twist === 0 && slice === SLICE_GOAL) {
-const cand = this.completeFromPath(frameCube, this.recPath, at, goal - at);
+const cand = this.completeLeafFast(frameCube, at, goal - at);
 if (cand !== null) {
 const clean = simplifyMoves(cand);
 if (clean.length < goal) {
@@ -554,6 +588,37 @@ return false;
 return true;
 }
 const t = this.tables;
+if (at >= REC_ORDER_PLY) {
+for (let face = 0; face < 6; face++) {
+if (!moveAllowed(face, prevFace, prevPrevFace)) continue;
+for (let power = 0; power < 3; power++) {
+const m = face * 3 + power;
+if (depth === 1 && G1[m]) continue;
+const nf = t.flipMove[flip * 18 + m];
+const ns = t.sliceMove[slice * 18 + m];
+if (t.pruneFlipSlice[nf * SLICE_N + ns] > depth - 1) continue;
+const nt = t.twistMove[twist * 18 + m];
+let h = t.pruneTwistSlice[nt * SLICE_N + ns];
+if (h > depth - 1) continue;
+if (depth - 1 < t.prun3Cap) {
+const packed = t.rawFsToSym[nf * SLICE_N + ns];
+const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[nt * 16 + (packed & 15)];
+if (prun3Get(t, idx3) > depth - 1) continue;
+} else {
+const s = t.twistSymToRep[nt];
+if (t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]] > depth - 1) continue;
+}
+this.recPath[at] = m;
+this.recCpStack[at + 1] = t.cpMoveAll[this.recCpStack[at] * 18 + m];
+this.recSsStack[at + 1] = t.ssMoveAll[this.recSsStack[at] * 18 + m];
+const keep = this.enumRec(
+depth - 1, nf, nt, ns, face, prevFace, at + 1, frameCube, goal,
+);
+if (!keep) return false;
+}
+}
+return true;
+}
 const base = at * 18;
 let n = 0;
 for (let face = 0; face < 6; face++) {
@@ -598,6 +663,8 @@ this.kidIdx[base + k] = this.kidIdx[base + argmin];
 this.kidIdx[base + argmin] = tmp;
 const m = this.kidMove[base + this.kidIdx[base + k]];
 this.recPath[at] = m;
+this.recCpStack[at + 1] = t.cpMoveAll[this.recCpStack[at] * 18 + m];
+this.recSsStack[at + 1] = t.ssMoveAll[this.recSsStack[at] * 18 + m];
 const keep = this.enumRec(
 depth - 1,
 t.flipMove[flip * 18 + m],
