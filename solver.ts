@@ -9,6 +9,8 @@ twistOf, flipOf, sliceOf, cornerPermOf, udEdgePermOf, slicePermOf, sliceSeqOf,
 import type { Tables } from './tables.ts';
 import { FRAMES } from './frames.ts';
 import type { Frame } from './frames.ts';
+import { createWasmFinisher } from './wasmEngine.ts';
+import type { WasmFinisher } from './wasmEngine.ts';
 const MAX_DEPTH1 = 12;
 const EARLY_EXIT = 14;
 const MAIN_STOP = 16;
@@ -64,8 +66,12 @@ private leafStart2 = 0;
 private leafAbort = false;
 statsNodes1 = 0;
 statsNodes2 = 0;
+private wasm: WasmFinisher;
+private activeFrameCube!: Cubie;
+private activeGoal = 0;
 constructor(tables: Tables) {
 this.tables = tables;
+this.wasm = createWasmFinisher(tables, (at, cp, sp) => this.onWasmLeaf(at, cp, sp));
 }
 private bound1(flip: number, twist: number, slice: number): number {
 const t = this.tables;
@@ -546,11 +552,49 @@ this.recCpStack[0] = cornerPermOf(frameCube.cp);
 this.recSsStack[0] = sliceOf(frameCube.ep) * SLICE_PERM_N + sliceSeqOf(frameCube.ep);
 this.recCp0 = this.recCpStack[0];
 this.recSs0 = this.recSsStack[0];
+this.activeFrameCube = frameCube;
+this.activeGoal = goal;
 this.enumRec(
 d1, flipOf(frameCube.eo), twistOf(frameCube.co), sliceOf(frameCube.ep),
 -1, -1, 0, frameCube, goal,
 );
 return this.recUsed;
+}
+private onWasmLeaf(at: number, cp: number, sp: number): number {
+const t = this.tables;
+const maxDepth2 = this.activeGoal - at;
+const frameCube = this.activeFrameCube;
+const path = this.wasm.recPath;
+this.nodes2 = 0;
+this.aborted = false;
+this.budget2 = FINISHER_PHASE2_NODES;
+this.leafBudget2 = Number.MAX_SAFE_INTEGER;
+this.leafStart2 = 0;
+this.leafAbort = false;
+const sEp = this.stageEp, wEp = this.stageEpW;
+for (let i = 0; i < 12; i++) sEp[i] = frameCube.ep[i];
+for (let j = 0; j < at; j++) {
+const eb = path[j] * 12;
+for (let i = 0; i < 12; i++) wEp[i] = sEp[t.moveEpPerm[eb + i]];
+for (let i = 0; i < 12; i++) sEp[i] = wEp[i];
+}
+const ep = udEdgePermOf(sEp);
+let out: number[] | null = null;
+if (t.pruneEpSp[ep * SLICE_PERM_N + sp] <= maxDepth2) {
+out = this.finishStage(at, maxDepth2, path, cp, ep, sp);
+}
+this.statsNodes2 += this.nodes2;
+const wasAborted = this.aborted;
+this.aborted = false;
+const cand = wasAborted ? null : out;
+if (cand !== null) {
+const clean = simplifyMoves(cand);
+if (clean.length < this.activeGoal) {
+this.recFound = clean;
+return 1;
+}
+}
+return 0;
 }
 private completeLeafFast(frameCube: Cubie, at: number, maxDepth2: number): number[] | null {
 const t = this.tables;
@@ -633,33 +677,13 @@ return true;
 }
 const t = this.tables;
 if (at >= REC_ORDER_PLY) {
-for (let face = 0; face < 6; face++) {
-if (!moveAllowed(face, prevFace, prevPrevFace)) continue;
-for (let power = 0; power < 3; power++) {
-const m = face * 3 + power;
-if (depth === 1 && G1[m]) continue;
-const nf = t.flipMove[flip * 18 + m];
-const ns = t.sliceMove[slice * 18 + m];
-if (t.pruneFlipSlice[nf * SLICE_N + ns] > depth - 1) continue;
-const nt = t.twistMove[twist * 18 + m];
-let h = t.pruneTwistSlice[nt * SLICE_N + ns];
-if (h > depth - 1) continue;
-if (depth - 1 < t.prun3Cap) {
-const packed = t.rawFsToSym[nf * SLICE_N + ns];
-const idx3 = (packed >>> 4) * TWIST_N + t.twistConj[nt * 16 + (packed & 15)];
-if (prun3Cheap(t, idx3, depth - 1) > depth - 1) continue;
-} else {
-const s = t.twistSymToRep[nt];
-if (t.pruneTwistFlip[t.twistClassOf[nt] * FLIP_N + t.flipBySym[nf * 8 + s]] > depth - 1) continue;
-}
-this.recPath[at] = m;
-const keep = this.enumRec(
-depth - 1, nf, nt, ns, face, prevFace, at + 1, frameCube, goal,
-);
-if (!keep) return false;
-}
-}
-return true;
+const w = this.wasm;
+for (let j = 0; j < at; j++) w.recPath[j] = this.recPath[j];
+w.setState(this.recUsed - 1, this.recCap, 0, this.recCp0, this.recSs0);
+const keep = w.enumRec(depth, flip, twist, slice, prevFace, prevPrevFace, at, goal);
+this.recUsed = w.getUsed();
+if (w.getAborted() !== 0) this.recAborted = true;
+return keep !== 0;
 }
 const base = at * 18;
 let n = 0;
