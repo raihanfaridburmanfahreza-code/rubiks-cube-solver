@@ -129,6 +129,12 @@ prun3Cap: number;
 fsClassCount: number;
 fsSymMove: Int32Array;
 fsSelfSym: Uint16Array;
+twist16ToSym: Uint16Array;
+twist16ClassCount: number;
+twist16SelfSym: Uint16Array;
+twist16SymMove: Uint16Array;
+cpConj: Uint16Array;
+cornerPdb: Uint8Array;
 pruneTwistFlip: Uint8Array;
 twistClassOf: Uint16Array;
 twistSymToRep: Uint8Array;
@@ -820,6 +826,11 @@ twistConj: Uint16Array;
 fsSymMove: Int32Array;
 fsSelfSym: Uint16Array;
 classCount: number;
+twist16ToSym: Uint16Array;
+twist16ClassCount: number;
+twist16SelfSym: Uint16Array;
+twist16SymMove: Uint16Array;
+cpConj: Uint16Array;
 buildMs: number;
 }
 function buildPrun3(twistMove: Uint16Array, flipMove: Uint16Array, sliceMove: Uint16Array, hCap: number): Prun3Build {
@@ -953,6 +964,57 @@ mask |= 1 << conjS;
 }
 fsSelfSymArr.push(mask);
 }
+const twist16ToSym = new Uint16Array(TWIST_N).fill(0xffff);
+const repTw16: number[] = [];
+const tw16SelfSymArr: number[] = [];
+const imgTw = new Int32Array(NS);
+for (let tw = 0; tw < TWIST_N; tw++) {
+if (twist16ToSym[tw] !== 0xffff) continue;
+let best = 99999;
+let bestS = 0;
+for (let s = 0; s < NS; s++) {
+const cand = twistConj[tw * NS + s];
+imgTw[s] = cand;
+if (cand < best) { best = cand; bestS = s; }
+}
+const cls = repTw16.length;
+repTw16.push(best);
+for (let s = 0; s < NS; s++) {
+const reducer = actComp[bestS * NS + actInv[s]];
+twist16ToSym[imgTw[s]] = (cls << 4) | reducer;
+}
+let mask = 0;
+for (let s = 0; s < NS; s++) {
+if (imgTw[s] === tw) {
+const conjS = actComp[actComp[bestS * NS + s] * NS + actInv[bestS]];
+mask |= 1 << conjS;
+}
+}
+tw16SelfSymArr.push(mask);
+}
+const twist16ClassCount = repTw16.length;
+const twist16SelfSym = Uint16Array.from(tw16SelfSymArr);
+const twist16SymMove = new Uint16Array(twist16ClassCount * 18);
+for (let c = 0; c < twist16ClassCount; c++) {
+const rep = repTw16[c];
+for (let m = 0; m < 18; m++) {
+twist16SymMove[c * 18 + m] = twist16ToSym[twistMove[rep * 18 + m]];
+}
+}
+const cpConj = new Uint16Array(PERM_N * NS);
+{
+const srcP: number[] = new Array(8);
+const dstP: number[] = new Array(8);
+for (let cp = 0; cp < PERM_N; cp++) {
+decodePerm(cp, 8, srcP);
+const base = cp * NS;
+for (let s = 0; s < NS; s++) {
+const cMap = syms[s].cornerMap;
+const invCp = symInv[s].cp;
+for (let p = 0; p < 8; p++) dstP[cMap[p]] = invCp[srcP[p]];
+cpConj[base + s] = permOf(dstP, 8);
+}
+}
 }
 const classCount = repRawFs.length;
 const fsSelfSym = Uint16Array.from(fsSelfSymArr);
@@ -967,76 +1029,17 @@ const nsl = sliceMove[rsl * 18 + m];
 fsSymMove[c * 18 + m] = rawFsToSym[nf * SLICE_N + nsl];
 }
 }
-const N = classCount * TWIST_N;
-const prun3 = new Uint8Array((N + 3) >>> 2);
-prun3.fill(0xff);
-const get2 = (idx: number): number => (prun3[idx >>> 2] >>> ((idx & 3) << 1)) & 3;
-const set2 = (idx: number, code: number): void => {
-const b = idx >>> 2;
-const sh = (idx & 3) << 1;
-prun3[b] = (prun3[b] & ~(3 << sh)) | (code << sh);
+// 2-bit prun3, prun3Le4, and 8-bit cornerPdb are built directly inside WebAssembly.Memory by wasmEngine.ts
+void hCap;
+return {
+prun3: new Uint8Array(0),
+prun3Le4: new Int32Array(0),
+le4Count: 0,
+rawFsToSym, twistConj, fsSymMove, fsSelfSym, classCount,
+twist16ToSym, twist16ClassCount, twist16SelfSym, twist16SymMove, cpConj,
+buildMs: Date.now() - t0,
 };
-const codeFor = (d: number): number => (d <= hCap - 3 ? 0 : d - (hCap - 3));
-const leList: number[] = [];
-const startClass = rawFsToSym[SLICE_GOAL] >>> 4;
-let qCurr = new Int32Array(8_000_000);
-let qNext = new Int32Array(8_000_000);
-let qn = 0;
-const startIdx = startClass * TWIST_N;
-set2(startIdx, codeFor(0));
-leList.push((startIdx << 3) | 0);
-qCurr[qn++] = startIdx;
-for (let d = 0; d <= hCap - 2; d++) {
-const last = d === hCap - 2;
-const nd = d + 1;
-const code = codeFor(nd);
-const record = nd <= hCap - 4;
-let qnNext = 0;
-for (let i = 0; i < qn; i++) {
-const cur = qCurr[i];
-const cl = (cur / TWIST_N) | 0;
-const tw = cur - cl * TWIST_N;
-const fsRow = cl * 18;
-const twRow = tw * 18;
-for (let m = 0; m < 18; m++) {
-const packed = fsSymMove[fsRow + m];
-const ncl = packed >>> 4;
-const ntw = twistConj[twistMove[twRow + m] * NS + (packed & 15)];
-const nidx = ncl * TWIST_N + ntw;
-if (get2(nidx) === 3) {
-set2(nidx, code);
-if (record) leList.push((nidx << 3) | nd);
-if (!last) qNext[qnNext++] = nidx;
-const ss = fsSelfSym[ncl];
-if (ss !== 1) {
-for (let s = 1; s < NS; s++) {
-if (ss & (1 << s)) {
-const sidx = ncl * TWIST_N + twistConj[ntw * NS + s];
-if (get2(sidx) === 3) {
-set2(sidx, code);
-if (record) leList.push((sidx << 3) | nd);
-if (!last) qNext[qnNext++] = sidx;
 }
-}
-}
-}
-}
-}
-}
-const tmp = qCurr; qCurr = qNext; qNext = tmp;
-qn = qnNext;
-if (qn === 0) break;
-}
-let leSize = 16384;
-while (leList.length * 4 > leSize * 3) leSize *= 2;
-const prun3Le4 = new Int32Array(leSize).fill(-1);
-const leMask = leSize - 1;
-for (const e of leList) {
-let slot = Math.imul(e >>> 3, 2654435761) & leMask;
-while (prun3Le4[slot] !== -1) slot = (slot + 1) & leMask;
-prun3Le4[slot] = e;
-}
-return { prun3, prun3Le4, le4Count: leList.length, rawFsToSym, twistConj, fsSymMove, fsSelfSym, classCount, buildMs: Date.now() - t0 };
 }
 export function buildCpSsMoves(moveCpPerm: Int32Array, moveEpPerm: Int32Array): {
 cpMoveAll: Uint16Array; ssMoveAll: Uint16Array;
@@ -1134,6 +1137,12 @@ prun3Cap,
 fsClassCount: p3.classCount,
 fsSymMove: p3.fsSymMove,
 fsSelfSym: p3.fsSelfSym,
+twist16ToSym: p3.twist16ToSym,
+twist16ClassCount: p3.twist16ClassCount,
+twist16SelfSym: p3.twist16SelfSym,
+twist16SymMove: p3.twist16SymMove,
+cpConj: p3.cpConj,
+cornerPdb: new Uint8Array(0),
 pruneTwistFlip,
 twistClassOf: sym.twistClassOf,
 twistSymToRep: sym.twistSymToRep,

@@ -734,9 +734,14 @@ return true;
 const t = this.tables;
 if (at >= REC_ORDER_PLY) {
 const w = this.wasm;
-for (let j = 0; j < at; j++) w.recPath[j] = this.recPath[j];
+let cpAt = this.recCp0;
+for (let j = 0; j < at; j++) {
+const m = this.recPath[j];
+w.recPath[j] = m;
+cpAt = t.cpMoveAll[cpAt * 18 + m];
+}
 w.setState(this.recUsed - 1, this.recCap, 0, this.recCp0, this.recSs0);
-const keep = w.enumRec(depth, flip, twist, slice, prevFace, prevPrevFace, at, goal);
+const keep = w.enumRec(depth, flip, twist, slice, cpAt, prevFace, prevPrevFace, at, goal);
 this.recUsed = w.getUsed();
 if (w.getAborted() !== 0) this.recAborted = true;
 return keep !== 0;
